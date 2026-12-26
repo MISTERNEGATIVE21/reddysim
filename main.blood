@@ -10,6 +10,7 @@ priv fn usage() -> str {
 
     Commands:
       tui         Open interactive file launcher & simulator TUI
+      run         Execute SystemVerilog `initial` testbench ($$display, assert, $$finish)
       lint        Parse, elaborate, detect undeclared nets & combinational loops
       info        Print flattened hierarchy, ports, signals, clocks, topo schedule
       sim         Run built-in cycle-accurate simulator (with optional VCD, --wave & stimulus)
@@ -19,6 +20,8 @@ priv fn usage() -> str {
       compile     Generate C model and compile to a native executable via clang
 
     Options:
+      -I DIR            Add include directory for `include directives (repeatable)
+      -D NAME[=VAL]     Define preprocessor macro (repeatable)
       --top NAME        Explicit top module name
       --cycles N        Number of clock cycles for sim/compile (default: 16)
       --clk NAME        Clock signal name (default: auto-detect)
@@ -38,6 +41,8 @@ pub struct Opts {
     cmd: str = "",
     files: Vec<str> = [],
     top: str = "",
+    include_dirs: Vec<str> = [],
+    defines: Vec<(str, str)> = [],
     cycles: u64 = 16,
     clk: str = "",
     rst: str = "",
@@ -61,6 +66,15 @@ priv fn parse_opts(args: Vec<str>) -> Opts fails { reddysim.ast.Diag } {
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" { o.help = true; return move o }
+        else if a == "--lint-only" { o.cmd = "lint" }
+        else if a == "-I" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing -I dir") }; o.include_dirs.push(args[i].clone()) }
+        else if a.starts_with("-I") && a.len() > 2 { o.include_dirs.push(a[2..a.len()].clone()) }
+        else if a == "-D" {
+            i += 1
+            if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing -D macro") }
+            o.defines.push(parse_define_flag(args[i]))
+        }
+        else if a.starts_with("-D") && a.len() > 2 { o.defines.push(parse_define_flag(a[2..a.len()].clone())) }
         else if a == "--top" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --top value") }; o.top = args[i].clone() }
         else if a == "--cycles" {
             i += 1
@@ -87,13 +101,32 @@ priv fn parse_opts(args: Vec<str>) -> Opts fails { reddysim.ast.Diag } {
     move o
 }
 
+priv fn parse_define_flag(spec: str) -> (str, str) {
+    let eq_opt: Option<u64> = try { .Some(spec.find("=")?) } catch { NotFound { .. } => .None }
+    if eq_opt is .Some(eq) {
+        (spec[0..eq].clone(), spec[(eq + 1)..spec.len()].clone())
+    } else {
+        (spec.clone(), "1")
+    }
+}
+
 priv fn load_design(opts: Opts) -> reddysim.elab.FlatDesign needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let pp_opts = reddysim.preproc.PreprocOptions {
+        include_dirs: opts.include_dirs.clone(),
+        defines: opts.defines.clone(),
+    }
     let sources: Vec<str> = []
+    let all_diags: Vec<reddysim.ast.Diag> = []
     for f in opts.files {
-        sources.push(std.sys.Fs.read_text(f)?)
+        let raw = std.sys.Fs.read_text(f)?
+        let base_dir = std.path.parent(f) catch { NotFound { .. } => "." }
+        let (pp_src, pp_diags) = reddysim.preproc.preprocess(raw, base_dir, pp_opts)
+        for dg in move pp_diags { all_diags.push(move dg) }
+        sources.push(move pp_src)
     }
     let (ast, parse_diags) = reddysim.parser.parse_sources(sources)
-    reddysim.elab.elaborate(move ast, opts.top, move parse_diags)
+    for dg in move parse_diags { all_diags.push(move dg) }
+    reddysim.elab.elaborate(move ast, opts.top, move all_diags)
 }
 
 priv fn print_diags(design: reddysim.elab.FlatDesign) needs { std.sys.Stdio } {
@@ -224,6 +257,23 @@ pub fn main() -> u8 needs { std.sys.Host } {
     print_diags(design)
     if design.has_errors() {
         return 1
+    }
+
+    if opts.cmd == "run" {
+        let st = reddysim.sim.SimState.new(design, opts.vcd != "" || opts.show_wave)
+        st.run_initial(design)
+        let out_text = st.stdout_log.clone()
+        let total_asserts = st.asserts_pass + st.asserts_fail
+        if total_asserts > 0 {
+            out_text.push("assertions: ${st.asserts_pass} passed, ${st.asserts_fail} failed\n")
+        }
+        if opts.vcd != "" {
+            try { std.sys.write_text(opts.vcd, st.vcd_buf)? }
+            catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: VCD write failed: $path"); return 1 } }
+            out_text.push("VCD written: ${opts.vcd}\n")
+        }
+        try { std.sys.Stdio.write_out(out_text)? } catch { std.sys.IoError { .. } => { return 1 } }
+        return if st.asserts_fail > 0 { 1 } else { st.exit_code }
     }
 
     if opts.cmd == "lint" {

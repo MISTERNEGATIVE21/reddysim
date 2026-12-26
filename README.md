@@ -19,10 +19,11 @@
   - Radix switching (`hex`, `dec`, `bin`, `sgn`), edge jumping (`n`/`p`), pan/zoom, live cursor readout, and marker **`Δt`** measurement
   - Opens **any** IEEE 1364 `.vcd` file (from Verilator, Icarus Verilog, Questa, Vivado, or REDDY SIM itself)
   - Auto-falls back to `--static` snapshot mode when piped or non-TTY
-- **Verilog/SystemVerilog engine**
-  - Lexer & recursive-descent parser: modules, ANSI/non-ANSI ports, `parameter`/`localparam`, `wire`/`reg`/`logic`/`integer`, `assign`, `always`/`always_ff`/`always_comb`, `if`/`else`, `case`/`default`/`endcase`, blocking (`=`) & non-blocking (`<=`), full operator precedence, bit/part-selects, `{...}` concat, `{N{...}}` replication, and hierarchical instantiations (named & positional).
-  - Elaboration & static lint: hierarchy flattening, undeclared signal checks, multi-driver warnings, 3-color DFS combinational loop detection, and topological scheduling.
-  - Built-in cycle-accurate simulator: combinational settling, `posedge`/`negedge`/level edge detection, two-phase non-blocking commit, stimulus scripts (`set`/`eval`/`tick`/`check`/`print`), and IEEE 1364 VCD dumping.
+- **Verilog / IEEE 1800-2023 SystemVerilog engine**
+  - **Preprocessor (`preproc.blood`, Clause 22):** `` `define `` (object & function-like macros), `` `undef ``, nested `` `ifdef ``/`` `ifndef ``/`` `elsif ``/`` `else ``/`` `endif ``, `` `include `` with `-I DIR`, `-D NAME[=VAL]`, and line continuations `\`.
+  - **Lexer & Parser (Clauses 6, 9–12, 16, 20–21):** modules, ANSI/non-ANSI ports, `parameter`/`localparam`, `typedef enum` (global & local), SV types (`logic`, `bit`, `byte`, `int`, `shortint`, `longint`, `integer`), unpacked memory arrays (`logic [7:0] mem [0:DEPTH-1]`), `assign`, `always`/`always_ff`/`always_comb`/`always_latch`/`initial`, `if`/`else`, `case`/`casez`/`casex`/`default`, `unique`/`priority`, `for`/`while`/`repeat`, compound ops (`+=`, `-=`, `&=`, `|=`, `^=`, `++`, `--`), `**`, `~^`/`^~`, reductions (`&`, `|`, `^`, `~&`, `~|`, `~^`), indexed part-select (`[base +: width]` / `[base -: width]`), `{...}` concat, `{N{...}}` replication, immediate `assert`, `$clog2`, `$signed`/`$unsigned`, `$display`/`$write`/`$info`/`$warning`/`$error`/`$fatal`/`$finish`, and hierarchical instantiations.
+  - **Elaboration & static lint:** hierarchy flattening, constant folding (`$clog2`, `**`, params), undeclared signal checks, multi-driver warnings, 3-color DFS combinational loop detection, and topological scheduling.
+  - **Simulator & testbench runner:** cycle-accurate combinational settling, `posedge`/`negedge`/level edge detection, two-phase non-blocking commit (including array elements), `initial` block execution (`reddysim run`), assertions counter, stimulus scripts (`set`/`eval`/`tick`/`check`/`print`), and IEEE 1364 VCD dumping.
 - **Verilator-style code generation**
   - `emit-c` — generates `V<top>.h`, `V<top>.c`, and `V<top>_main.c` (`V<top>_init` / `V<top>_eval`)
   - `compile` — generates C and compiles a native executable via `clang`
@@ -87,6 +88,12 @@ blood build reddysim.main -o ./reddysim
 # Interactive launcher TUI
 ./reddysim
 
+# Run a self-checking IEEE 1800-2023 SystemVerilog testbench
+./reddysim run examples/sv2023_tb.sv
+
+# Lint with preprocessor defines & include paths (Verilator-style --lint-only also works)
+./reddysim lint -I include -D DEBUG=1 examples/sync_fifo.sv
+
 # Lint & check combinational loops
 ./reddysim lint examples/hier_adder.v
 
@@ -121,6 +128,7 @@ blood build reddysim.main -o ./reddysim
 reddysim/
 ├── package.blood        # Blood package manifest
 ├── main.blood           # CLI dispatcher & TUI entrypoint
+├── preproc.blood        # IEEE 1800-2023 Clause 22 preprocessor (`define, `ifdef, `include)
 ├── ast.blood            # Arena-indexed AST, literals, diagnostics
 ├── lexer.blood          # Verilog/SystemVerilog lexer
 ├── parser.blood         # Recursive-descent parser
@@ -131,14 +139,16 @@ reddysim/
 ├── wave.blood           # Surfer-style terminal waveform viewer
 ├── tui.blood            # Interactive launcher TUI
 ├── engine_tests.blood   # Unit & integration test suite
-└── examples/            # counter.v, alu.v, fsm_moore1011.v, fsm.stim, hier_adder.v, spi_shift.v
+└── examples/            # counter.v, alu.v, fsm_moore1011.v, hier_adder.v, spi_shift.v, sync_fifo.sv, sv2023_tb.sv, sv2023_features.sv
 ```
 
 ---
 
-## Current Scope
+## IEEE 1800-2023 Status & Honest Scope
 
-REDDY SIM is a 2-state, up-to-64-bit synthesizable Verilog/SV engine built to explore EDA tooling in Blood (which is itself pre-alpha). It does not yet implement full IEEE 1800, 4-state X/Z simulation, unpacked memory arrays/`$readmemh`, `for`/`generate` loops, or full `always_ff`/`always_comb` lowering in `emit-blood`.
+REDDY SIM is grounded in **IEEE Std 1800-2023** and its SV-2023 examples are cross-checked against `verilator 5.054 --lint-only -Wall`. It implements the core **2-state, up-to-64-bit synthesizable RTL + lightweight testbench subset** (preprocessor, `typedef enum`, unpacked arrays, `$clog2`, `always_ff`/`always_comb`/`initial`, `for`/`while`/`repeat`, immediate `assert`, `$display`/`$finish`, indexed part-selects, reductions, `**`, compound assignments, hierarchy flattening, loop detection, C/Blood codegen, VCD viewer, and interactive TUI).
+
+**Not yet implemented** (IEEE 1800-2023 full spec / full Verilator parity is multi-hundred-thousand-LOC territory): 4-state `X`/`Z` arithmetic simulation, `class`/OOP & UVM, constrained randomization (`rand`/`constraint`), concurrent SVA properties/sequences, `interface`/`modport`/`package`, `generate` loops, function body evaluation/inlining, DPI-C/VPI, multi-threaded partitioned scheduling, and full `always_ff`/`always_comb` lowering in `emit-blood`.
 
 ---
 

@@ -1,0 +1,410 @@
+namespace reddysim.preproc
+
+@derive(Eq, Show)
+pub struct MacroDef {
+    name: str,
+    params: Vec<str>,
+    has_params: bool,
+    body: str,
+}
+
+@derive(Eq, Show)
+pub struct PreprocOptions {
+    include_dirs: Vec<str> = [],
+    defines: Vec<(str, str)> = [],
+}
+
+@derive(Copy, Eq, Show)
+priv struct CondFrame {
+    parent_active: bool,
+    branch_active: bool,
+    any_taken: bool,
+}
+
+/// IEEE 1800-2023 Clause 22 SystemVerilog preprocessor.
+/// Supports: `define (object & function-like), `undef, `ifdef/`ifndef/`elsif/`else/`endif,
+/// `include "file", line continuations `\`, and recursive expansion guards.
+pub fn preprocess(
+    src: str,
+    base_dir: str,
+    opts: PreprocOptions,
+) -> (str, Vec<reddysim.ast.Diag>) needs { std.sys.Fs } {
+    let macros: Map<str, MacroDef> = Map.new()
+    for pair in opts.defines {
+        macros.insert(pair.0.clone(), MacroDef { name: pair.0.clone(), params: [], has_params: false, body: pair.1.clone() })
+    }
+    let diags: Vec<reddysim.ast.Diag> = []
+    let out = ""
+    let inc_stack: Set<str> = Set.new()
+    process_text(src, base_dir, opts.include_dirs, mut macros, mut diags, mut out, mut inc_stack, 0)
+    (move out, move diags)
+}
+
+priv fn join_continuations(src: str) -> Vec<str> {
+    let raw_lines: Vec<str> = []
+    for l in src.lines() { raw_lines.push(l.clone()) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < raw_lines.len() {
+        let cur = raw_lines[i].clone()
+        while cur.ends_with("\\") && (i + 1) < raw_lines.len() {
+            cur = cur[0..(cur.len() - 1)].clone()
+            cur.push(" ")
+            i += 1
+            cur.push(raw_lines[i])
+        }
+        out.push(move cur)
+        i += 1
+    }
+    move out
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8) || b == 36u8
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn read_ident(s: str, start: u64) -> (str, u64) {
+    let i = start
+    while i < s.len() && is_ident_char(s.byte(i)) { i += 1 }
+    (s[start..i].clone(), i)
+}
+
+priv fn skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn parse_define_body(rest: str) -> Option<MacroDef> {
+    let i = skip_ws(rest, 0)
+    if i >= rest.len() || !is_ident_start(rest.byte(i)) {
+        return .None
+    }
+    let (name, after_name) = read_ident(rest, i)
+    let params: Vec<str> = []
+    let has_params = false
+    let pos = after_name
+
+    // Function-like macro requires '(' immediately after name (no whitespace, IEEE 1800-2023 §22.5.1)
+    if pos < rest.len() && rest.byte(pos) == 40u8 {
+        has_params = true
+        pos += 1
+        loop {
+            pos = skip_ws(rest, pos)
+            if pos >= rest.len() { break }
+            if rest.byte(pos) == 41u8 { pos += 1; break }
+            let (pn, after_p) = read_ident(rest, pos)
+            if pn != "" { params.push(pn) }
+            pos = skip_ws(rest, after_p)
+            if pos < rest.len() && rest.byte(pos) == 44u8 {
+                pos += 1
+                continue
+            }
+            if pos < rest.len() && rest.byte(pos) == 41u8 {
+                pos += 1
+            }
+            break
+        }
+    }
+    pos = skip_ws(rest, pos)
+    let raw_body = if pos < rest.len() { rest[pos..rest.len()].trim() } else { "" }
+    // Strip trailing // comment on macro definition
+    let body = strip_line_comment(raw_body)
+    .Some(MacroDef { name, params, has_params, body })
+}
+
+priv fn strip_line_comment(s: str) -> str {
+    let in_str = false
+    let i: u64 = 0
+    while (i + 1) < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { in_str = !in_str }
+        else if !in_str && b == 47u8 && s.byte(i + 1) == 47u8 {
+            return s[0..i].trim()
+        }
+        i += 1
+    }
+    s.trim()
+}
+
+priv fn expand_line(line: str, macros: Map<str, MacroDef>, depth: u64, line_no: u64, mut diags: Vec<reddysim.ast.Diag>) -> str {
+    if depth > 16 { return line.clone() }
+    let out = ""
+    let n = line.len()
+    let i: u64 = 0
+    let in_str = false
+
+    while i < n {
+        let b = line.byte(i)
+        if b == 34u8 {
+            in_str = !in_str
+            out.push("\"")
+            i += 1
+            continue
+        }
+        // Pass // comment through untouched
+        if !in_str && b == 47u8 && (i + 1) < n && line.byte(i + 1) == 47u8 {
+            out.push(line[i..n])
+            break
+        }
+        if !in_str && b == 96u8 && (i + 1) < n && is_ident_start(line.byte(i + 1)) { // '`'
+            let (mname, after) = read_ident(line, i + 1)
+            if mname == "timescale" || mname == "default_nettype" || mname == "resetall" || mname == "celldefine" || mname == "endcelldefine" || mname == "pragma" {
+                // Skip whole directive line
+                return ""
+            }
+            if macros.get_view(mname) is .Some(mdef) {
+                if mdef.has_params {
+                    let ppos = skip_ws(line, after)
+                    if ppos < n && line.byte(ppos) == 40u8 {
+                        let (args, end_pos) = parse_macro_args(line, ppos + 1)
+                        let sub = substitute_params(mdef, args)
+                        out.push(expand_line(sub, macros, depth + 1, line_no, mut diags))
+                        i = end_pos
+                        continue
+                    }
+                    diags.push(reddysim.ast.diag_err(line_no, i + 1, "macro '$mname' expects arguments"))
+                    i = after
+                    continue
+                } else {
+                    out.push(expand_line(mdef.body, macros, depth + 1, line_no, mut diags))
+                    i = after
+                    continue
+                }
+            }
+            // Unknown backtick token: pass through
+            out.push(line[i..after])
+            i = after
+            continue
+        }
+        out.push(line[i..(i + 1)])
+        i += 1
+    }
+    move out
+}
+
+priv fn parse_macro_args(line: str, start: u64) -> (Vec<str>, u64) {
+    let args: Vec<str> = []
+    let n = line.len()
+    let i = start
+    let paren_depth: u64 = 0
+    let cur_start = i
+    while i < n {
+        let b = line.byte(i)
+        if b == 40u8 { paren_depth += 1 }
+        else if b == 41u8 {
+            if paren_depth == 0 {
+                args.push(line[cur_start..i].trim())
+                return (move args, i + 1)
+            }
+            paren_depth -= 1
+        } else if b == 44u8 && paren_depth == 0 {
+            args.push(line[cur_start..i].trim())
+            cur_start = i + 1
+        }
+        i += 1
+    }
+    (move args, n)
+}
+
+priv fn substitute_params(mdef: MacroDef, args: [str]) -> str {
+    let body = mdef.body
+    let out = ""
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let b = body.byte(i)
+        if is_ident_start(b) {
+            let (word, after) = read_ident(body, i)
+            let replaced = for pi in 0..mdef.params.len() {
+                if mdef.params[pi] == word && pi < args.len() {
+                    out.push(args[pi])
+                    break true
+                }
+            } else { false }
+            if !replaced { out.push(word) }
+            i = after
+        } else {
+            out.push(body[i..(i + 1)])
+            i += 1
+        }
+    }
+    move out
+}
+
+priv fn is_active(stack: [CondFrame]) -> bool {
+    if stack.len() == 0 { true }
+    else { stack[stack.len() - 1].branch_active }
+}
+
+priv fn handle_directive(
+    line: str,
+    line_no: u64,
+    mut macros: Map<str, MacroDef>,
+    mut cond_stack: Vec<CondFrame>,
+    mut diags: Vec<reddysim.ast.Diag>,
+) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("`") { return .None }
+    let (kw, after_kw) = read_ident(trimmed, 1)
+    let rest = if after_kw < trimmed.len() { trimmed[after_kw..trimmed.len()].trim() } else { "" }
+
+    if kw == "ifdef" || kw == "ifndef" {
+        let parent = is_active(cond_stack)
+        let (name, _) = read_ident(rest, 0)
+        let defined = macros.contains(name)
+        let cond = if kw == "ifdef" { defined } else { !defined }
+        let take = parent && cond
+        cond_stack.push(CondFrame { parent_active: parent, branch_active: take, any_taken: take })
+        return .Some("")
+    }
+    if kw == "elsif" {
+        if cond_stack.len() == 0 {
+            diags.push(reddysim.ast.diag_err(line_no, 1, "unmatched `elsif"))
+            return .Some("")
+        }
+        let idx = cond_stack.len() - 1
+        let fr = cond_stack[idx]
+        let (name, _) = read_ident(rest, 0)
+        let take = fr.parent_active && !fr.any_taken && macros.contains(name)
+        cond_stack[idx] = CondFrame { parent_active: fr.parent_active, branch_active: take, any_taken: fr.any_taken || take }
+        return .Some("")
+    }
+    if kw == "else" {
+        if cond_stack.len() == 0 {
+            diags.push(reddysim.ast.diag_err(line_no, 1, "unmatched `else"))
+            return .Some("")
+        }
+        let idx = cond_stack.len() - 1
+        let fr = cond_stack[idx]
+        let take = fr.parent_active && !fr.any_taken
+        cond_stack[idx] = CondFrame { parent_active: fr.parent_active, branch_active: take, any_taken: true }
+        return .Some("")
+    }
+    if kw == "endif" {
+        if cond_stack.len() == 0 {
+            diags.push(reddysim.ast.diag_err(line_no, 1, "unmatched `endif"))
+        } else {
+            let _ = cond_stack.pop() catch { NotFound { .. } => CondFrame { parent_active: true, branch_active: true, any_taken: false } }
+        }
+        return .Some("")
+    }
+    if !is_active(cond_stack) {
+        return .Some("")
+    }
+    if kw == "define" {
+        if parse_define_body(rest) is .Some(mdef) {
+            macros.insert(mdef.name.clone(), move mdef)
+        } else {
+            diags.push(reddysim.ast.diag_err(line_no, 1, "malformed `define"))
+        }
+        return .Some("")
+    }
+    if kw == "undef" {
+        let (name, _) = read_ident(rest, 0)
+        let _ = macros.remove(name)
+        return .Some("")
+    }
+    if kw == "undefineall" {
+        macros = Map.new()
+        return .Some("")
+    }
+    if kw == "include" {
+        // Return filename sentinel prefixed with "INC:"
+        let q1 = rest.find("\"") catch { NotFound { .. } => { return .Some("") } }
+        let start = q1 + 1
+        let tail = rest[start..rest.len()].clone()
+        let end = tail.find("\"") catch { NotFound { .. } => { return .Some("") } }
+        let fname = tail[0..end].clone()
+        return .Some("INC:$fname")
+    }
+    if kw == "timescale" || kw == "default_nettype" || kw == "resetall" || kw == "celldefine" || kw == "endcelldefine" || kw == "pragma" {
+        return .Some("")
+    }
+    .None
+}
+
+priv fn process_text(
+    src: str,
+    base_dir: str,
+    inc_dirs: [str],
+    mut macros: Map<str, MacroDef>,
+    mut diags: Vec<reddysim.ast.Diag>,
+    mut out: str,
+    mut inc_stack: Set<str>,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > 16 {
+        diags.push(reddysim.ast.diag_err(0, 0, "include nesting depth exceeded"))
+        return
+    }
+    let lines = join_continuations(src)
+    let cond_stack: Vec<CondFrame> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let line_no = i + 1
+        let d_res = handle_directive(line, line_no, mut macros, mut cond_stack, mut diags)
+        if d_res is .Some(action) {
+            if action.starts_with("INC:") {
+                let fname = action[4..action.len()].clone()
+                let resolved = resolve_include(fname, base_dir, inc_dirs)
+                if resolved == "" {
+                    diags.push(reddysim.ast.diag_err(line_no, 1, "cannot find included file '$fname'"))
+                } else if inc_stack.contains(resolved) {
+                    diags.push(reddysim.ast.diag_err(line_no, 1, "recursive include detected: '$resolved'"))
+                } else {
+                    let inc_src = std.sys.Fs.read_text(resolved) catch {
+                        std.sys.IoError { .. } | std.Malformed { .. } => {
+                            diags.push(reddysim.ast.diag_err(line_no, 1, "failed reading include '$resolved'"))
+                            out.push("\n")
+                            continue
+                        },
+                    }
+                    let _ = inc_stack.insert(resolved.clone())
+                    let child_dir = std.path.parent(resolved) catch { NotFound { .. } => base_dir }
+                    process_text(inc_src, child_dir, inc_dirs, mut macros, mut diags, mut out, mut inc_stack, depth + 1)
+                    let _ = inc_stack.remove(resolved)
+                }
+            } else {
+                out.push("\n")
+            }
+            continue
+        }
+        if !is_active(cond_stack) {
+            out.push("\n")
+            continue
+        }
+        out.push(expand_line(line, macros, 0, line_no, mut diags))
+        out.push("\n")
+    }
+    if cond_stack.len() > 0 {
+        diags.push(reddysim.ast.diag_err(lines.len(), 1, "unterminated `ifdef/`ifndef block"))
+    }
+}
+
+priv fn resolve_include(fname: str, base_dir: str, inc_dirs: [str]) -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(fname) catch { std.sys.IoError { .. } => false }) {
+        return fname.clone()
+    }
+    if base_dir != "" {
+        let p = std.path.join(base_dir, fname)
+        if (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) {
+            return p
+        }
+    }
+    for dir in inc_dirs {
+        let p = std.path.join(dir, fname)
+        if (std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }) {
+            return p
+        }
+    }
+    ""
+}

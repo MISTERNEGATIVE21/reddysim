@@ -60,6 +60,28 @@ pub enum TokKind {
     KwDefault,
     KwEndcase,
     KwInteger,
+    KwInt,
+    KwShortint,
+    KwLongint,
+    KwByte,
+    KwBit,
+    KwUnsigned,
+    KwTypedef,
+    KwEnum,
+    KwInitial,
+    KwAlwaysLatch,
+    KwFor,
+    KwWhile,
+    KwRepeat,
+    KwCasez,
+    KwCasex,
+    KwUnique,
+    KwPriority,
+    KwAssert,
+    KwFunction,
+    KwEndfunction,
+    KwReturn,
+    KwAutomatic,
     // Punctuation
     LParen,
     RParen,
@@ -101,6 +123,19 @@ pub enum TokKind {
     PipePipe, // ||
     Caret,    // ^
     Tilde,    // ~
+    StarStar, // **
+    TildeAmp, // ~&
+    TildePipe,// ~|
+    TildeCaret,// ~^ or ^~
+    PlusEq,   // +=
+    MinusEq,  // -=
+    AmpEq,    // &=
+    PipeEq,   // |=
+    CaretEq,  // ^=
+    PlusPlus, // ++
+    MinusMinus,// --
+    PlusColon,// +:
+    MinusColon,// -:
     Eof,
 }
 
@@ -143,6 +178,11 @@ pub struct NetDecl {
     is_signed: bool,
     msb: u64,
     lsb: u64,
+    is_array: bool = false,
+    arr_hi: u64 = 0,
+    arr_lo: u64 = 0,
+    has_init: bool = false,
+    init_expr: u64 = 0,
     line: u64,
 }
 
@@ -166,6 +206,9 @@ pub enum UnaryOp {
     RedAnd,
     RedOr,
     RedXor,
+    RedNand,
+    RedNor,
+    RedXnor,
 }
 
 @derive(Copy, Eq, Show)
@@ -175,9 +218,11 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    Pow,
     BitAnd,
     BitOr,
     BitXor,
+    BitXnor,
     LogAnd,
     LogOr,
     Shl,
@@ -198,6 +243,9 @@ pub enum Expr {
     Ident(str),
     BitSelect { name: str, idx: u64 },
     PartSelect { name: str, hi: u64, lo: u64 },
+    IndexedPartSelect { name: str, base: u64, width: u64, ascending: bool },
+    SysCall { name: str, args: Vec<u64> },
+    StringLit(str),
     Unary { op: UnaryOp, rhs: u64 },
     Binary { op: BinOp, lhs: u64, rhs: u64 },
     Ternary { cond: u64, then_e: u64, else_e: u64 },
@@ -214,6 +262,12 @@ pub struct LValue {
     is_bit: bool,
     bit_idx: u64,
     has_bit_expr: bool,
+    bit_expr: u64 = 0,
+    is_dynamic_idx: bool = false,
+    is_indexed_part: bool = false,
+    part_base_expr: u64 = 0,
+    part_width: u64 = 0,
+    part_ascending: bool = true,
 }
 
 pub fn simple_lvalue(move name: str) -> LValue {
@@ -227,13 +281,26 @@ pub struct CaseArm {
     body: u64,
 }
 
+@derive(Copy, Eq, Show)
+pub enum CaseKind {
+    Normal,
+    Casez,
+    Casex,
+}
+
 @derive(Eq, Show)
 pub enum Stmt {
     Empty,
     Block(Vec<u64>),
     Assign { lhs: LValue, rhs: u64, nonblocking: bool, line: u64 },
     If { cond: u64, then_s: u64, else_s: u64, has_else: bool, line: u64 },
-    Case { expr: u64, arms: Vec<CaseArm>, line: u64 },
+    Case { expr: u64, arms: Vec<CaseArm>, kind: CaseKind = .Normal, line: u64 },
+    For { init: u64, cond: u64, step: u64, body: u64, line: u64 },
+    While { cond: u64, body: u64, line: u64 },
+    Repeat { count: u64, body: u64, line: u64 },
+    Assert { cond: u64, msg: str, has_else: bool, else_s: u64, line: u64 },
+    SysTask { name: str, args: Vec<u64>, line: u64 },
+    Finish { code: u64, is_fatal: bool, line: u64 },
 }
 
 @derive(Copy, Eq, Show)
@@ -253,6 +320,8 @@ pub struct SensItem {
 pub enum AlwaysKind {
     Comb,
     Seq,
+    Latch,
+    Initial,
 }
 
 @derive(Eq, Show)
@@ -293,9 +362,17 @@ pub struct ModuleInst {
 }
 
 @derive(Eq, Show)
+pub struct EnumDef {
+    type_name: str,
+    width: u64,
+    members: Vec<(str, u64)>,
+}
+
+@derive(Eq, Show)
 pub struct Module {
     name: str,
     params: Vec<ParamDecl>,
+    enums: Vec<EnumDef> = [],
     nets: Vec<NetDecl>,
     assigns: Vec<ContAssign>,
     always_blocks: Vec<AlwaysBlock>,

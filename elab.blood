@@ -10,6 +10,11 @@ pub struct FlatSignal {
     is_signed: bool,
     msb: u64,
     lsb: u64,
+    is_array: bool = false,
+    arr_hi: u64 = 0,
+    arr_lo: u64 = 0,
+    has_init: bool = false,
+    init_expr: u64 = 0,
 }
 
 @derive(Copy, Eq, Show)
@@ -50,6 +55,8 @@ pub struct FlatDesign {
     assigns: Vec<FlatAssign>,
     comb_blocks: Vec<FlatAlways>,
     seq_blocks: Vec<FlatAlways>,
+    initial_blocks: Vec<FlatAlways> = [],
+    latch_blocks: Vec<FlatAlways> = [],
     comb_order: Vec<CombItemRef>,
     clocks: Vec<str>,
     diags: Vec<reddysim.ast.Diag>,
@@ -169,6 +176,24 @@ priv fn rewrite_expr(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u
             d.exprs.push(.PartSelect { name: qualify(prefix, name), hi, lo })
             nid
         },
+        .IndexedPartSelect { name, base, width, ascending } => {
+            let nb = rewrite_expr(mut d, base, prefix, params)
+            let nid = d.exprs.len()
+            d.exprs.push(.IndexedPartSelect { name: qualify(prefix, name), base: nb, width, ascending })
+            nid
+        },
+        .SysCall { name, args } => {
+            let nargs: Vec<u64> = []
+            for a in args { nargs.push(rewrite_expr(mut d, a, prefix, params)) }
+            let nid = d.exprs.len()
+            d.exprs.push(.SysCall { name, args: nargs })
+            nid
+        },
+        .StringLit(s) => {
+            let nid = d.exprs.len()
+            d.exprs.push(.StringLit(s))
+            nid
+        },
         .Unary { op, rhs } => {
             let nr = rewrite_expr(mut d, rhs, prefix, params)
             let nid = d.exprs.len()
@@ -226,6 +251,8 @@ priv fn rewrite_stmt(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u
             nid
         },
         .Assign { lhs, rhs, nonblocking, line } => {
+            let nbit_e = if lhs.is_dynamic_idx { rewrite_expr(mut d, lhs.bit_expr, prefix, params) } else { 0 }
+            let npart_e = if lhs.is_indexed_part { rewrite_expr(mut d, lhs.part_base_expr, prefix, params) } else { 0 }
             let nlhs = reddysim.ast.LValue {
                 name: qualify(prefix, lhs.name),
                 has_range: lhs.has_range,
@@ -234,6 +261,12 @@ priv fn rewrite_stmt(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u
                 is_bit: lhs.is_bit,
                 bit_idx: lhs.bit_idx,
                 has_bit_expr: lhs.has_bit_expr,
+                bit_expr: nbit_e,
+                is_dynamic_idx: lhs.is_dynamic_idx,
+                is_indexed_part: lhs.is_indexed_part,
+                part_base_expr: npart_e,
+                part_width: lhs.part_width,
+                part_ascending: lhs.part_ascending,
             }
             let nrhs = rewrite_expr(mut d, rhs, prefix, params)
             let nid = d.stmts.len()
@@ -248,7 +281,7 @@ priv fn rewrite_stmt(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u
             d.stmts.push(.If { cond: nc, then_s: nt, else_s: ne, has_else, line })
             nid
         },
-        .Case { expr, arms, line } => {
+        .Case { expr, arms, kind, line } => {
             let ne = rewrite_expr(mut d, expr, prefix, params)
             let narms: Vec<reddysim.ast.CaseArm> = []
             for arm in arms {
@@ -260,19 +293,86 @@ priv fn rewrite_stmt(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u
                 narms.push(reddysim.ast.CaseArm { matches: nm, is_default: arm.is_default, body: nb })
             }
             let nid = d.stmts.len()
-            d.stmts.push(.Case { expr: ne, arms: narms, line })
+            d.stmts.push(.Case { expr: ne, arms: narms, kind, line })
+            nid
+        },
+        .For { init, cond, step, body, line } => {
+            let ni = rewrite_stmt(mut d, init, prefix, params)
+            let nc = rewrite_expr(mut d, cond, prefix, params)
+            let ns = rewrite_stmt(mut d, step, prefix, params)
+            let nb = rewrite_stmt(mut d, body, prefix, params)
+            let nid = d.stmts.len()
+            d.stmts.push(.For { init: ni, cond: nc, step: ns, body: nb, line })
+            nid
+        },
+        .While { cond, body, line } => {
+            let nc = rewrite_expr(mut d, cond, prefix, params)
+            let nb = rewrite_stmt(mut d, body, prefix, params)
+            let nid = d.stmts.len()
+            d.stmts.push(.While { cond: nc, body: nb, line })
+            nid
+        },
+        .Repeat { count, body, line } => {
+            let nc = rewrite_expr(mut d, count, prefix, params)
+            let nb = rewrite_stmt(mut d, body, prefix, params)
+            let nid = d.stmts.len()
+            d.stmts.push(.Repeat { count: nc, body: nb, line })
+            nid
+        },
+        .Assert { cond, msg, has_else, else_s, line } => {
+            let nc = rewrite_expr(mut d, cond, prefix, params)
+            let ne = if has_else { rewrite_stmt(mut d, else_s, prefix, params) } else { 0 }
+            let nid = d.stmts.len()
+            d.stmts.push(.Assert { cond: nc, msg, has_else, else_s: ne, line })
+            nid
+        },
+        .SysTask { name, args, line } => {
+            let nargs: Vec<u64> = []
+            for a in args { nargs.push(rewrite_expr(mut d, a, prefix, params)) }
+            let nid = d.stmts.len()
+            d.stmts.push(.SysTask { name, args: nargs, line })
+            nid
+        },
+        .Finish { code, is_fatal, line } => {
+            let nid = d.stmts.len()
+            d.stmts.push(.Finish { code, is_fatal, line })
             nid
         },
     }
+}
+
+priv fn clog2_u64(n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    let v = n - 1
+    let bits: u64 = 0
+    while v > 0 { bits += 1; v = v >> 1 }
+    bits
+}
+
+priv fn pow_u64(base: u64, exp: u64) -> u64 {
+    let res: u64 = 1
+    let b = base
+    let e = exp
+    while e > 0 {
+        if (e & 1u64) == 1 { res = res * b }
+        b = b * b
+        e = e >> 1
+    }
+    res
 }
 
 priv fn eval_param(d: FlatDesign, id: u64, params: Map<str, u64>) -> u64 {
     match d.exprs[id] {
         .Num(lit) => lit.value,
         .Ident(name) => params.lookup(name) ?? 0,
+        .SysCall { name, args } => {
+            if name == "$$clog2" && args.len() >= 1 { clog2_u64(eval_param(d, args[0], params)) }
+            else if (name == "$$signed" || name == "$$unsigned") && args.len() >= 1 { eval_param(d, args[0], params) }
+            else { 0 }
+        },
         .Unary { op, rhs } => {
             let v = eval_param(d, rhs, params)
-            match op { .Neg => 0u64 - v, .BitNot => ~v, _ => v }
+            match op { .Neg => 0u64 - v, .BitNot => ~v, .LogNot => if v == 0 { 1 } else { 0 }, _ => v }
         },
         .Binary { op, lhs, rhs } => {
             let a = eval_param(d, lhs, params)
@@ -282,10 +382,26 @@ priv fn eval_param(d: FlatDesign, id: u64, params: Map<str, u64>) -> u64 {
                 .Sub => a - b,
                 .Mul => a * b,
                 .Div => if b == 0 { 0 } else { a / b },
-                .Shl => if b >= 64 { 0 } else { a << b },
-                .Shr => if b >= 64 { 0 } else { a >> b },
+                .Mod => if b == 0 { 0 } else { a % b },
+                .Pow => pow_u64(a, b),
+                .BitAnd => a & b,
+                .BitOr => a | b,
+                .BitXor => a ^ b,
+                .BitXnor => ~(a ^ b),
+                .Shl | .Ashl => if b >= 64 { 0 } else { a << b },
+                .Shr | .Ashr => if b >= 64 { 0 } else { a >> b },
+                .Eq => if a == b { 1 } else { 0 },
+                .Neq => if a != b { 1 } else { 0 },
+                .Lt => if a < b { 1 } else { 0 },
+                .Le => if a <= b { 1 } else { 0 },
+                .Gt => if a > b { 1 } else { 0 },
+                .Ge => if a >= b { 1 } else { 0 },
                 _ => 0,
             }
+        },
+        .Ternary { cond, then_e, else_e } => {
+            if eval_param(d, cond, params) != 0 { eval_param(d, then_e, params) }
+            else { eval_param(d, else_e, params) }
         },
         _ => 0,
     }
@@ -330,6 +446,11 @@ priv fn flatten_module(
                 is_signed: n.is_signed,
                 msb: n.msb,
                 lsb: n.lsb,
+                is_array: n.is_array,
+                arr_hi: n.arr_hi,
+                arr_lo: n.arr_lo,
+                has_init: n.has_init,
+                init_expr: if n.has_init { rewrite_expr(mut d, n.init_expr, prefix, params) } else { 0 },
             })
         }
     }
@@ -361,6 +482,8 @@ priv fn flatten_module(
         match blk.kind {
             .Comb => d.comb_blocks.push(move fblk),
             .Seq => d.seq_blocks.push(move fblk),
+            .Latch => d.latch_blocks.push(move fblk),
+            .Initial => d.initial_blocks.push(move fblk),
         }
     }
 
@@ -498,6 +621,17 @@ priv fn collect_expr_reads(d: FlatDesign, id: u64, mut reads: Set<str>, line: u6
             }
             let _ = reads.insert(name.clone())
         },
+        .IndexedPartSelect { name, base, .. } => {
+            if !d.sig_map.contains(name) {
+                diags.push(reddysim.ast.diag_err(line, 0, "undeclared signal '$name'"))
+            }
+            let _ = reads.insert(name.clone())
+            collect_expr_reads(d, base, mut reads, line, mut diags)
+        },
+        .SysCall { args, .. } => {
+            for a in args { collect_expr_reads(d, a, mut reads, line, mut diags) }
+        },
+        .StringLit(_) => {},
         .Unary { rhs, .. } => collect_expr_reads(d, rhs, mut reads, line, mut diags),
         .Binary { lhs, rhs, .. } => {
             collect_expr_reads(d, lhs, mut reads, line, mut diags)
@@ -533,13 +667,35 @@ priv fn collect_stmt_rw(d: FlatDesign, id: u64, mut reads: Set<str>, mut writes:
             collect_stmt_rw(d, then_s, mut reads, mut writes, mut diags)
             if has_else { collect_stmt_rw(d, else_s, mut reads, mut writes, mut diags) }
         },
-        .Case { expr, arms, line } => {
+        .Case { expr, arms, line, .. } => {
             collect_expr_reads(d, expr, mut reads, line, mut diags)
             for arm in arms {
                 for m in arm.matches { collect_expr_reads(d, m, mut reads, line, mut diags) }
                 collect_stmt_rw(d, arm.body, mut reads, mut writes, mut diags)
             }
         },
+        .For { init, cond, step, body, line } => {
+            collect_stmt_rw(d, init, mut reads, mut writes, mut diags)
+            collect_expr_reads(d, cond, mut reads, line, mut diags)
+            collect_stmt_rw(d, step, mut reads, mut writes, mut diags)
+            collect_stmt_rw(d, body, mut reads, mut writes, mut diags)
+        },
+        .While { cond, body, line } => {
+            collect_expr_reads(d, cond, mut reads, line, mut diags)
+            collect_stmt_rw(d, body, mut reads, mut writes, mut diags)
+        },
+        .Repeat { count, body, line } => {
+            collect_expr_reads(d, count, mut reads, line, mut diags)
+            collect_stmt_rw(d, body, mut reads, mut writes, mut diags)
+        },
+        .Assert { cond, has_else, else_s, line, .. } => {
+            collect_expr_reads(d, cond, mut reads, line, mut diags)
+            if has_else { collect_stmt_rw(d, else_s, mut reads, mut writes, mut diags) }
+        },
+        .SysTask { args, line, .. } => {
+            for a in args { collect_expr_reads(d, a, mut reads, line, mut diags) }
+        },
+        .Finish { .. } => {},
     }
 }
 
@@ -564,7 +720,7 @@ priv fn check_and_schedule(mut d: FlatDesign) {
             local_diags.push(reddysim.ast.diag_err(ca.line, 0, "undeclared signal '${ca.lhs.name}'"))
         }
         let _ = writes.insert(ca.lhs.name.clone())
-        if !ca.lhs.is_bit && !ca.lhs.has_range {
+        if !ca.lhs.is_bit && !ca.lhs.has_range && !ca.lhs.is_indexed_part {
             let prev = full_driver_count.lookup(ca.lhs.name) ?? 0
             full_driver_count.insert(ca.lhs.name.clone(), prev + 1)
             if prev >= 1 {

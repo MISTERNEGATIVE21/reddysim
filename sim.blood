@@ -1,22 +1,44 @@
 namespace reddysim.sim
 
+@derive(Copy, Eq, Show)
+pub struct MemWrite {
+    sid: u64,
+    idx: u64,
+    val: u64,
+}
+
 pub struct SimState {
     vals: Vec<u64>,
     prev_vals: Vec<u64>,
     nba_vals: Vec<u64>,
     nba_dirty: Vec<bool>,
+    mem_vals: Vec<Vec<u64>>,
+    mem_nba: Vec<MemWrite>,
     time: u64,
     vcd_buf: str,
     vcd_enabled: bool,
     vcd_ids: Vec<str>,
+    stdout_log: str,
+    asserts_pass: u64,
+    asserts_fail: u64,
+    finished: bool,
+    exit_code: u8,
 }
 
 pub fn SimState.new(design: reddysim.elab.FlatDesign, enable_vcd: bool) -> SimState {
     let n = design.signals.len()
     let vcd_ids: Vec<str> = []
-    if enable_vcd {
-        for i in 0..n {
+    let mem_vals: Vec<Vec<u64>> = []
+    for i in 0..n {
+        if enable_vcd {
             vcd_ids.push(make_vcd_id(i))
+        }
+        let sig = design.signals[i]
+        if sig.is_array {
+            let depth = if sig.arr_hi >= sig.arr_lo { (sig.arr_hi - sig.arr_lo) + 1 } else { 1 }
+            mem_vals.push(Vec.filled(depth, 0u64))
+        } else {
+            mem_vals.push([])
         }
     }
     let s = SimState {
@@ -24,10 +46,26 @@ pub fn SimState.new(design: reddysim.elab.FlatDesign, enable_vcd: bool) -> SimSt
         prev_vals: Vec.filled(n, 0u64),
         nba_vals: Vec.filled(n, 0u64),
         nba_dirty: Vec.filled(n, false),
+        mem_vals,
+        mem_nba: [],
         time: 0,
         vcd_buf: "",
         vcd_enabled: enable_vcd,
         vcd_ids,
+        stdout_log: "",
+        asserts_pass: 0,
+        asserts_fail: 0,
+        finished: false,
+        exit_code: 0,
+    }
+    // Apply declaration initializers (Clause 10.5)
+    for i in 0..n {
+        let sig = design.signals[i]
+        if sig.has_init && !sig.is_array {
+            let iv = eval_expr(design, s, s.vals, sig.init_expr)
+            s.vals[i] = reddysim.ast.mask_bits(iv, sig.width)
+            s.prev_vals[i] = s.vals[i]
+        }
     }
     if enable_vcd {
         s.write_vcd_header(design)
@@ -35,8 +73,50 @@ pub fn SimState.new(design: reddysim.elab.FlatDesign, enable_vcd: bool) -> SimSt
     move s
 }
 
+/// Runs all `initial` blocks at t=0 (Clause 9.2.1), supporting `$$display`, `$$readmemh`,
+/// `for`/`while`/`repeat`, `assert`, and `$$finish`.
+pub fn SimState.run_initial(mut s: SimState, design: reddysim.elab.FlatDesign) {
+    let empty: Vec<u64> = []
+    for blk in design.initial_blocks {
+        if s.finished { break }
+        exec_stmt(design, mut s, blk.body, empty, false)
+    }
+    eval_comb_settle(mut s, design)
+    for i in 0..s.vals.len() { s.prev_vals[i] = s.vals[i] }
+}
+
+/// Runs `initial` blocks with filesystem access so `$$readmemh` / `$$readmemb` work.
+pub fn SimState.load_mem_file(mut s: SimState, design: reddysim.elab.FlatDesign, sig_name: str, path: str, is_hex: bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let Some(sid) = design.sig_id(sig_name) else { return }
+    let sig = design.signals[sid]
+    if !sig.is_array { return }
+    let radix: u64 = if is_hex { 16 } else { 2 }
+    let idx: u64 = 0
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line == "" || line.starts_with("//") { continue }
+        for tok in line.split(" ") {
+            let t = tok.trim()
+            if t == "" { continue }
+            if idx >= s.mem_vals[sid].len() { break }
+            let v: u64 = 0
+            for ci in 0..t.len() {
+                let b = t.byte(ci)
+                if b == 95u8 { continue }
+                let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+                    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+                    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+                    else { 0 }
+                v = (v * radix) + d
+            }
+            s.mem_vals[sid][idx] = reddysim.ast.mask_bits(v, sig.width)
+            idx += 1
+        }
+    }
+}
+
 priv fn make_vcd_id(idx: u64) -> str {
-    // Printable ASCII 33 ('!') .. 126 ('~') -> base-94 identifier
     let n = idx
     let s = ""
     loop {
@@ -50,11 +130,12 @@ priv fn make_vcd_id(idx: u64) -> str {
 }
 
 priv fn SimState.write_vcd_header(mut s: SimState, design: reddysim.elab.FlatDesign) {
-    s.vcd_buf.push("$$version\n    reddysim VCD dumper\n$$end\n")
+    s.vcd_buf.push("$$version\n    REDDY SIM VCD dumper (IEEE 1800-2023)\n$$end\n")
     s.vcd_buf.push("$$timescale 1ns $$end\n")
     s.vcd_buf.push("$$scope module ${design.top_name} $$end\n")
     for i in 0..design.signals.len() {
         let sig = design.signals[i]
+        if sig.is_array { continue }
         let vtype = if sig.kind is .Reg { "reg" } else { "wire" }
         let id = s.vcd_ids[i]
         if sig.width == 1 {
@@ -68,8 +149,9 @@ priv fn SimState.write_vcd_header(mut s: SimState, design: reddysim.elab.FlatDes
 }
 
 priv fn fmt_bin(val: u64, width: u64) -> str {
+    let w = if width > 64 { 64 } else { width }
     let s = ""
-    let i = width
+    let i = w
     while i > 0 {
         i -= 1
         let bit = (val >> i) & 1u64
@@ -83,6 +165,7 @@ pub fn SimState.dump_vcd(mut s: SimState, design: reddysim.elab.FlatDesign) {
     s.vcd_buf.push("#${s.time}\n")
     for i in 0..design.signals.len() {
         let sig = design.signals[i]
+        if sig.is_array { continue }
         let v = s.vals[i]
         let id = s.vcd_ids[i]
         if sig.width == 1 {
@@ -100,32 +183,67 @@ pub fn SimState.set(mut s: SimState, design: reddysim.elab.FlatDesign, name: str
 }
 
 pub fn SimState.get(s: SimState, design: reddysim.elab.FlatDesign, name: str) -> u64 {
-    if design.sig_id(name) is .Some(id) {
-        s.vals[id]
-    } else {
-        0
+    if design.sig_id(name) is .Some(id) { s.vals[id] } else { 0 }
+}
+
+pub fn SimState.get_mem(s: SimState, design: reddysim.elab.FlatDesign, name: str, idx: u64) -> u64 {
+    if design.sig_id(name) is .Some(sid) {
+        let sig = design.signals[sid]
+        if sig.is_array && idx >= sig.arr_lo {
+            let off = idx - sig.arr_lo
+            if off < s.mem_vals[sid].len() { return s.mem_vals[sid][off] }
+        }
     }
+    0
 }
 
 priv fn sign_extend(val: u64, width: u64) -> i64 {
-    if width == 0 || width >= 64 {
-        return val.to_i64()
-    }
+    if width == 0 || width >= 64 { return val.to_i64() }
     let shift = 64u64 - width
     ((val << shift).to_i64()) >> shift.to_i64()
 }
 
-priv fn eval_expr(design: reddysim.elab.FlatDesign, vals: [u64], id: u64) -> u64 {
+priv fn clog2_u64(n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    let v = n - 1
+    let bits: u64 = 0
+    while v > 0 { bits += 1; v = v >> 1 }
+    bits
+}
+
+priv fn pow_u64(base: u64, exp: u64) -> u64 {
+    let res: u64 = 1
+    let b = base
+    let e = exp
+    while e > 0 {
+        if (e & 1u64) == 1 { res = res * b }
+        b = b * b
+        e = e >> 1
+    }
+    res
+}
+
+priv fn eval_expr(design: reddysim.elab.FlatDesign, s: SimState, vals: [u64], id: u64) -> u64 {
     match design.exprs[id] {
         .Num(lit) => lit.value,
+        .StringLit(_) => 0,
         .Ident(name) => {
             if design.sig_id(name) is .Some(sid) {
                 reddysim.ast.mask_bits(vals[sid], design.signals[sid].width)
             } else { 0 }
         },
         .BitSelect { name, idx } => {
-            let b = eval_expr(design, vals, idx)
+            let b = eval_expr(design, s, vals, idx)
             if design.sig_id(name) is .Some(sid) {
+                let sig = design.signals[sid]
+                if sig.is_array {
+                    // Unpacked memory array read: mem[addr]
+                    if b >= sig.arr_lo {
+                        let off = b - sig.arr_lo
+                        if off < s.mem_vals[sid].len() { return s.mem_vals[sid][off] }
+                    }
+                    return 0
+                }
                 if b >= 64 { 0 } else { (vals[sid] >> b) & 1u64 }
             } else { 0 }
         },
@@ -137,43 +255,48 @@ priv fn eval_expr(design: reddysim.elab.FlatDesign, vals: [u64], id: u64) -> u64
                 reddysim.ast.mask_bits(vals[sid] >> bot, w)
             } else { 0 }
         },
+        .IndexedPartSelect { name, base, width, ascending } => {
+            let b = eval_expr(design, s, vals, base)
+            let lo = if ascending { b } else if b + 1 >= width { (b + 1) - width } else { 0 }
+            if design.sig_id(name) is .Some(sid) {
+                if lo >= 64 { 0 } else { reddysim.ast.mask_bits(vals[sid] >> lo, width) }
+            } else { 0 }
+        },
+        .SysCall { name, args } => {
+            if name == "$$clog2" && args.len() >= 1 { clog2_u64(eval_expr(design, s, vals, args[0])) }
+            else if (name == "$$signed" || name == "$$unsigned") && args.len() >= 1 { eval_expr(design, s, vals, args[0]) }
+            else { 0 }
+        },
         .Unary { op, rhs } => {
-            let v = eval_expr(design, vals, rhs)
+            let v = eval_expr(design, s, vals, rhs)
+            let w = expr_width(design, rhs)
             match op {
                 .Pos => v,
                 .Neg => 0u64 - v,
                 .BitNot => ~v,
                 .LogNot => if v == 0 { 1 } else { 0 },
-                .RedAnd => {
-                    let w = expr_width(design, rhs)
-                    if reddysim.ast.mask_bits(v, w) == reddysim.ast.mask_bits(~0u64, w) { 1 } else { 0 }
-                },
-                .RedOr => if v != 0 { 1 } else { 0 },
-                .RedXor => {
-                    let w = expr_width(design, rhs)
-                    let m = reddysim.ast.mask_bits(v, w)
-                    let p: u64 = 0
-                    let x = m
-                    while x != 0 {
-                        p = p ^ (x & 1u64)
-                        x = x >> 1
-                    }
-                    p
-                },
+                .RedAnd => if reddysim.ast.mask_bits(v, w) == reddysim.ast.mask_bits(~0u64, w) { 1 } else { 0 },
+                .RedOr => if reddysim.ast.mask_bits(v, w) != 0 { 1 } else { 0 },
+                .RedNand => if reddysim.ast.mask_bits(v, w) == reddysim.ast.mask_bits(~0u64, w) { 0 } else { 1 },
+                .RedNor => if reddysim.ast.mask_bits(v, w) != 0 { 0 } else { 1 },
+                .RedXor => parity(reddysim.ast.mask_bits(v, w)),
+                .RedXnor => 1u64 - parity(reddysim.ast.mask_bits(v, w)),
             }
         },
         .Binary { op, lhs, rhs } => {
-            let a = eval_expr(design, vals, lhs)
-            let b = eval_expr(design, vals, rhs)
+            let a = eval_expr(design, s, vals, lhs)
+            let b = eval_expr(design, s, vals, rhs)
             match op {
                 .Add => a + b,
                 .Sub => a - b,
                 .Mul => a * b,
                 .Div => if b == 0 { 0 } else { a / b },
                 .Mod => if b == 0 { 0 } else { a % b },
+                .Pow => pow_u64(a, b),
                 .BitAnd => a & b,
                 .BitOr => a | b,
                 .BitXor => a ^ b,
+                .BitXnor => ~(a ^ b),
                 .LogAnd => if a != 0 && b != 0 { 1 } else { 0 },
                 .LogOr => if a != 0 || b != 0 { 1 } else { 0 },
                 .Shl | .Ashl => if b >= 64 { 0 } else { a << b },
@@ -193,24 +316,24 @@ priv fn eval_expr(design: reddysim.elab.FlatDesign, vals: [u64], id: u64) -> u64
             }
         },
         .Ternary { cond, then_e, else_e } => {
-            if eval_expr(design, vals, cond) != 0 {
-                eval_expr(design, vals, then_e)
+            if eval_expr(design, s, vals, cond) != 0 {
+                eval_expr(design, s, vals, then_e)
             } else {
-                eval_expr(design, vals, else_e)
+                eval_expr(design, s, vals, else_e)
             }
         },
         .Concat(items) => {
             let acc: u64 = 0
             for it in items {
                 let w = expr_width(design, it)
-                let v = reddysim.ast.mask_bits(eval_expr(design, vals, it), w)
+                let v = reddysim.ast.mask_bits(eval_expr(design, s, vals, it), w)
                 acc = if w >= 64 { v } else { (acc << w) | v }
             }
             acc
         },
         .Repeat { count, elem } => {
             let w = expr_width(design, elem)
-            let v = reddysim.ast.mask_bits(eval_expr(design, vals, elem), w)
+            let v = reddysim.ast.mask_bits(eval_expr(design, s, vals, elem), w)
             let acc: u64 = 0
             for _ in 0..count {
                 acc = if w >= 64 { v } else { (acc << w) | v }
@@ -220,16 +343,28 @@ priv fn eval_expr(design: reddysim.elab.FlatDesign, vals: [u64], id: u64) -> u64
     }
 }
 
+priv fn parity(x: u64) -> u64 {
+    let p: u64 = 0
+    let v = x
+    while v != 0 { p = p ^ (v & 1u64); v = v >> 1 }
+    p
+}
+
 pub fn expr_width(design: reddysim.elab.FlatDesign, id: u64) -> u64 {
     match design.exprs[id] {
         .Num(lit) => lit.width,
-        .Ident(name) => {
-            if design.sig_id(name) is .Some(sid) { design.signals[sid].width } else { 32 }
+        .StringLit(_) => 0,
+        .Ident(name) => if design.sig_id(name) is .Some(sid) { design.signals[sid].width } else { 32 },
+        .BitSelect { name, .. } => {
+            if design.sig_id(name) is .Some(sid) && design.signals[sid].is_array {
+                design.signals[sid].width
+            } else { 1 }
         },
-        .BitSelect { .. } => 1,
         .PartSelect { hi, lo, .. } => if hi >= lo { (hi - lo) + 1 } else { (lo - hi) + 1 },
+        .IndexedPartSelect { width, .. } => width,
+        .SysCall { .. } => 32,
         .Unary { op, rhs } => match op {
-            .LogNot | .RedAnd | .RedOr | .RedXor => 1,
+            .LogNot | .RedAnd | .RedOr | .RedXor | .RedNand | .RedNor | .RedXnor => 1,
             _ => expr_width(design, rhs),
         },
         .Binary { op, lhs, rhs } => match op {
@@ -254,23 +389,87 @@ pub fn expr_width(design: reddysim.elab.FlatDesign, id: u64) -> u64 {
     }
 }
 
-priv fn apply_lvalue(cur: u64, lhs: reddysim.ast.LValue, rhs_val: u64, sig_width: u64) -> u64 {
-    if lhs.is_bit {
-        let bit = lhs.bit_idx
-        if bit >= 64 { return cur }
-        let mask = 1u64 << bit
-        let cleared = cur & (~mask)
-        let nv = cleared | ((rhs_val & 1u64) << bit)
+priv fn apply_lvalue(cur: u64, lhs: reddysim.ast.LValue, rhs_val: u64, sig_width: u64, bit_idx_val: u64) -> u64 {
+    if lhs.is_indexed_part {
+        let lo = if lhs.part_ascending { bit_idx_val }
+            else if bit_idx_val + 1 >= lhs.part_width { (bit_idx_val + 1) - lhs.part_width }
+            else { 0 }
+        let fm = reddysim.ast.mask_bits(~0u64, lhs.part_width) << lo
+        let nv = (cur & (~fm)) | ((reddysim.ast.mask_bits(rhs_val, lhs.part_width)) << lo)
+        reddysim.ast.mask_bits(nv, sig_width)
+    } else if lhs.is_bit {
+        if bit_idx_val >= 64 { return cur }
+        let mask = 1u64 << bit_idx_val
+        let nv = (cur & (~mask)) | ((rhs_val & 1u64) << bit_idx_val)
         reddysim.ast.mask_bits(nv, sig_width)
     } else if lhs.has_range {
         let top = if lhs.hi >= lhs.lo { lhs.hi } else { lhs.lo }
         let bot = if lhs.hi >= lhs.lo { lhs.lo } else { lhs.hi }
         let w = (top - bot) + 1
-        let field_mask = reddysim.ast.mask_bits(~0u64, w) << bot
-        let nv = (cur & (~field_mask)) | ((reddysim.ast.mask_bits(rhs_val, w)) << bot)
+        let fm = reddysim.ast.mask_bits(~0u64, w) << bot
+        let nv = (cur & (~fm)) | ((reddysim.ast.mask_bits(rhs_val, w)) << bot)
         reddysim.ast.mask_bits(nv, sig_width)
     } else {
         reddysim.ast.mask_bits(rhs_val, sig_width)
+    }
+}
+
+priv fn format_display_args(design: reddysim.elab.FlatDesign, s: SimState, vals: [u64], args: [u64]) -> str {
+    if args.len() == 0 { return "" }
+    match design.exprs[args[0]] {
+        .StringLit(fmt) => {
+            let out = ""
+            let arg_i: u64 = 1
+            let i: u64 = 0
+            while i < fmt.len() {
+                let b = fmt.byte(i)
+                if b == 37u8 && (i + 1) < fmt.len() { // '%'
+                    let spec = fmt.byte(i + 1)
+                    if spec == 37u8 { out.push("%"); i += 2; continue }
+                    let v = if arg_i < args.len() { eval_expr(design, s, vals, args[arg_i]) } else { 0 }
+                    arg_i += 1
+                    if spec == 100u8 || spec == 68u8 { // %d
+                        let tmp = ""; std.text.push_u64(mut tmp, v); out.push(tmp)
+                    } else if spec == 104u8 || spec == 72u8 || spec == 120u8 || spec == 88u8 { // %h / %x
+                        let hex = "0123456789abcdef"
+                        let started = false
+                        let shift: u64 = 64
+                        while shift > 0 {
+                            shift -= 4
+                            let nib = (v >> shift) & 0xFu64
+                            if nib != 0 || started || shift == 0 {
+                                started = true
+                                out.push(hex[nib..(nib + 1)])
+                            }
+                        }
+                    } else if spec == 98u8 || spec == 66u8 { // %b
+                        out.push(fmt_bin(v, 8))
+                    } else if spec == 116u8 { // %t
+                        let tmp = ""; std.text.push_u64(mut tmp, s.time); out.push(tmp)
+                    } else {
+                        let tmp = ""; std.text.push_u64(mut tmp, v); out.push(tmp)
+                    }
+                    i += 2
+                    continue
+                }
+                if b == 92u8 && (i + 1) < fmt.len() && fmt.byte(i + 1) == 110u8 {
+                    out.push("\n"); i += 2; continue
+                }
+                out.push(fmt[i..(i + 1)])
+                i += 1
+            }
+            move out
+        },
+        _ => {
+            let out = ""
+            for i in 0..args.len() {
+                if i > 0 { out.push(" ") }
+                let tmp = ""
+                std.text.push_u64(mut tmp, eval_expr(design, s, vals, args[i]))
+                out.push(tmp)
+            }
+            move out
+        },
     }
 }
 
@@ -281,55 +480,62 @@ priv fn exec_stmt(
     snapshot: [u64],
     is_seq: bool,
 ) {
+    if s.finished { return }
     match design.stmts[id] {
         .Empty => {},
         .Block(items) => {
-            for it in items { exec_stmt(design, mut s, it, snapshot, is_seq) }
+            for it in items {
+                exec_stmt(design, mut s, it, snapshot, is_seq)
+                if s.finished { return }
+            }
         },
         .Assign { lhs, rhs, nonblocking, .. } => {
-            let rhs_val = if is_seq {
-                eval_expr(design, snapshot, rhs)
+            let rhs_val = if is_seq { eval_expr(design, s, snapshot, rhs) } else { eval_expr(design, s, s.vals, rhs) }
+            let dyn_idx: u64 = if lhs.is_dynamic_idx {
+                if is_seq { eval_expr(design, s, snapshot, lhs.bit_expr) } else { eval_expr(design, s, s.vals, lhs.bit_expr) }
+            } else if lhs.is_indexed_part {
+                if is_seq { eval_expr(design, s, snapshot, lhs.part_base_expr) } else { eval_expr(design, s, s.vals, lhs.part_base_expr) }
             } else {
-                eval_expr(design, s.vals, rhs)
+                lhs.bit_idx
             }
             if design.sig_id(lhs.name) is .Some(sid) {
-                let sw = design.signals[sid].width
+                let sig = design.signals[sid]
+                if sig.is_array && lhs.is_bit {
+                    // Unpacked array element write: mem[addr] <= data
+                    if dyn_idx >= sig.arr_lo {
+                        let off = dyn_idx - sig.arr_lo
+                        if off < s.mem_vals[sid].len() {
+                            let masked = reddysim.ast.mask_bits(rhs_val, sig.width)
+                            if nonblocking && is_seq {
+                                s.mem_nba.push(MemWrite { sid, idx: off, val: masked })
+                            } else {
+                                s.mem_vals[sid][off] = masked
+                            }
+                        }
+                    }
+                    return
+                }
                 if nonblocking && is_seq {
                     let base = if s.nba_dirty[sid] { s.nba_vals[sid] } else { s.vals[sid] }
-                    s.nba_vals[sid] = apply_lvalue(base, lhs, rhs_val, sw)
+                    s.nba_vals[sid] = apply_lvalue(base, lhs, rhs_val, sig.width, dyn_idx)
                     s.nba_dirty[sid] = true
                 } else {
-                    s.vals[sid] = apply_lvalue(s.vals[sid], lhs, rhs_val, sw)
+                    s.vals[sid] = apply_lvalue(s.vals[sid], lhs, rhs_val, sig.width, dyn_idx)
                 }
             }
         },
         .If { cond, then_s, else_s, has_else, .. } => {
-            let cv = if is_seq {
-                eval_expr(design, snapshot, cond)
-            } else {
-                eval_expr(design, s.vals, cond)
-            }
-            if cv != 0 {
-                exec_stmt(design, mut s, then_s, snapshot, is_seq)
-            } else if has_else {
-                exec_stmt(design, mut s, else_s, snapshot, is_seq)
-            }
+            let cv = if is_seq { eval_expr(design, s, snapshot, cond) } else { eval_expr(design, s, s.vals, cond) }
+            if cv != 0 { exec_stmt(design, mut s, then_s, snapshot, is_seq) }
+            else if has_else { exec_stmt(design, mut s, else_s, snapshot, is_seq) }
         },
         .Case { expr, arms, .. } => {
-            let ev = if is_seq {
-                eval_expr(design, snapshot, expr)
-            } else {
-                eval_expr(design, s.vals, expr)
-            }
+            let ev = if is_seq { eval_expr(design, s, snapshot, expr) } else { eval_expr(design, s, s.vals, expr) }
             let matched = false
             for arm in arms {
                 if arm.is_default { continue }
                 for m in arm.matches {
-                    let mv = if is_seq {
-                        eval_expr(design, snapshot, m)
-                    } else {
-                        eval_expr(design, s.vals, m)
-                    }
+                    let mv = if is_seq { eval_expr(design, s, snapshot, m) } else { eval_expr(design, s, s.vals, m) }
                     if ev == mv {
                         exec_stmt(design, mut s, arm.body, snapshot, is_seq)
                         matched = true
@@ -340,11 +546,69 @@ priv fn exec_stmt(
             }
             if !matched {
                 for arm in arms {
-                    if arm.is_default {
-                        exec_stmt(design, mut s, arm.body, snapshot, is_seq)
-                        break
-                    }
+                    if arm.is_default { exec_stmt(design, mut s, arm.body, snapshot, is_seq); break }
                 }
+            }
+        },
+        .For { init, cond, step, body, .. } => {
+            exec_stmt(design, mut s, init, snapshot, is_seq)
+            for _iter in 0..4096 {
+                let cv = if is_seq { eval_expr(design, s, snapshot, cond) } else { eval_expr(design, s, s.vals, cond) }
+                if cv == 0 || s.finished { break }
+                exec_stmt(design, mut s, body, snapshot, is_seq)
+                exec_stmt(design, mut s, step, snapshot, is_seq)
+            }
+        },
+        .While { cond, body, .. } => {
+            for _iter in 0..4096 {
+                let cv = if is_seq { eval_expr(design, s, snapshot, cond) } else { eval_expr(design, s, s.vals, cond) }
+                if cv == 0 || s.finished { break }
+                exec_stmt(design, mut s, body, snapshot, is_seq)
+            }
+        },
+        .Repeat { count, body, .. } => {
+            let n = if is_seq { eval_expr(design, s, snapshot, count) } else { eval_expr(design, s, s.vals, count) }
+            let cap = if n > 4096 { 4096 } else { n }
+            for _ in 0..cap {
+                if s.finished { break }
+                exec_stmt(design, mut s, body, snapshot, is_seq)
+            }
+        },
+        .Assert { cond, has_else, else_s, line, .. } => {
+            let cv = if is_seq { eval_expr(design, s, snapshot, cond) } else { eval_expr(design, s, s.vals, cond) }
+            if cv != 0 {
+                s.asserts_pass += 1
+            } else {
+                s.asserts_fail += 1
+                s.stdout_log.push("[ASSERT FAIL] line $line t=${s.time}ns\n")
+                if has_else { exec_stmt(design, mut s, else_s, snapshot, is_seq) }
+            }
+        },
+        .SysTask { name, args, line } => {
+            let msg = if is_seq { format_display_args(design, s, snapshot, args) }
+                else { format_display_args(design, s, s.vals, args) }
+            if name == "$$display" || name == "$$info" {
+                s.stdout_log.push(msg)
+                s.stdout_log.push("\n")
+            } else if name == "$$write" {
+                s.stdout_log.push(msg)
+            } else if name == "$$warning" {
+                s.stdout_log.push("[WARN line $line] ")
+                s.stdout_log.push(msg)
+                s.stdout_log.push("\n")
+            } else if name == "$$error" {
+                s.asserts_fail += 1
+                s.stdout_log.push("[ERROR line $line] ")
+                s.stdout_log.push(msg)
+                s.stdout_log.push("\n")
+            }
+        },
+        .Finish { code, is_fatal, line } => {
+            s.finished = true
+            s.exit_code = if is_fatal { 1u8 } else { code.to_u8() }
+            if is_fatal {
+                s.asserts_fail += 1
+                s.stdout_log.push("[FATAL line $line t=${s.time}ns]\n")
             }
         },
     }
@@ -365,14 +629,9 @@ priv fn sens_triggered(design: reddysim.elab.FlatDesign, prev: [u64], curr: [u64
     false
 }
 
-/// Evaluates combinational logic until settled, checks edges for sequential blocks,
-/// commits non-blocking assignments simultaneously, then re-settles combinational outputs.
-/// Matches Verilator's eval() loop semantics.
 pub fn SimState.eval(mut s: SimState, design: reddysim.elab.FlatDesign) {
-    // Phase 1: Settle combinational logic
+    if s.finished { return }
     eval_comb_settle(mut s, design)
-
-    // Phase 2: Snapshot state & fire triggered sequential blocks (two-phase NBA)
     let snapshot = s.vals.clone()
     let fired = false
     for blk in design.seq_blocks {
@@ -388,14 +647,13 @@ pub fn SimState.eval(mut s: SimState, design: reddysim.elab.FlatDesign) {
                 s.nba_dirty[i] = false
             }
         }
-        // Phase 3: Re-settle combinational logic driven by updated registers
+        for mw in s.mem_nba {
+            s.mem_vals[mw.sid][mw.idx] = mw.val
+        }
+        s.mem_nba.clear()
         eval_comb_settle(mut s, design)
     }
-
-    // Save previous values for next edge detection
-    for i in 0..s.vals.len() {
-        s.prev_vals[i] = s.vals[i]
-    }
+    for i in 0..s.vals.len() { s.prev_vals[i] = s.vals[i] }
 }
 
 priv fn eval_comb_settle(mut s: SimState, design: reddysim.elab.FlatDesign) {
@@ -406,9 +664,12 @@ priv fn eval_comb_settle(mut s: SimState, design: reddysim.elab.FlatDesign) {
             match item {
                 .Assign(idx) => {
                     let ca = design.assigns[idx]
-                    let v = eval_expr(design, s.vals, ca.rhs)
+                    let v = eval_expr(design, s, s.vals, ca.rhs)
                     if design.sig_id(ca.lhs.name) is .Some(sid) {
-                        s.vals[sid] = apply_lvalue(s.vals[sid], ca.lhs, v, design.signals[sid].width)
+                        let bidx = if ca.lhs.is_dynamic_idx { eval_expr(design, s, s.vals, ca.lhs.bit_expr) }
+                            else if ca.lhs.is_indexed_part { eval_expr(design, s, s.vals, ca.lhs.part_base_expr) }
+                            else { ca.lhs.bit_idx }
+                        s.vals[sid] = apply_lvalue(s.vals[sid], ca.lhs, v, design.signals[sid].width, bidx)
                     }
                 },
                 .CombBlock(idx) => {
@@ -424,8 +685,8 @@ priv fn eval_comb_settle(mut s: SimState, design: reddysim.elab.FlatDesign) {
     }
 }
 
-/// Convenience helper: toggle clock low -> eval -> dump, then high -> eval -> dump.
 pub fn SimState.tick(mut s: SimState, design: reddysim.elab.FlatDesign, clk: str) {
+    if s.finished { return }
     s.set(design, clk, 0)
     s.eval(design)
     s.dump_vcd(design)

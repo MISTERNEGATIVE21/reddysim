@@ -43,6 +43,20 @@ priv fn emit_expr_c(design: reddysim.elab.FlatDesign, id: u64, state_prefix: str
             let w = (top - bot) + 1
             "((${state_prefix}${sanitize_ident(name)} >> ${bot}U) & ${mask_hex(w)})"
         },
+        .IndexedPartSelect { name, base, width, ascending } => {
+            let be = emit_expr_c(design, base, state_prefix)
+            let lo = if ascending { "($be)" } else { "(($be) + 1ULL >= ${width}ULL ? ($be) + 1ULL - ${width}ULL : 0ULL)" }
+            "((${state_prefix}${sanitize_ident(name)} >> $lo) & ${mask_hex(width)})"
+        },
+        .SysCall { name, args } => {
+            if name == "$$clog2" && args.len() >= 1 {
+                let a = emit_expr_c(design, args[0], state_prefix)
+                "((uint64_t)((($a) <= 1ULL) ? 0ULL : (64 - __builtin_clzll(($a) - 1ULL))))"
+            } else if (name == "$$signed" || name == "$$unsigned") && args.len() >= 1 {
+                emit_expr_c(design, args[0], state_prefix)
+            } else { "0ULL" }
+        },
+        .StringLit(s) => "\"$s\"",
         .Unary { op, rhs } => {
             let r = emit_expr_c(design, rhs, state_prefix)
             match op {
@@ -56,6 +70,12 @@ priv fn emit_expr_c(design: reddysim.elab.FlatDesign, id: u64, state_prefix: str
                 },
                 .RedOr => "(($r) != 0ULL ? 1ULL : 0ULL)",
                 .RedXor => "((uint64_t)(__builtin_popcountll($r) & 1))",
+                .RedNand => {
+                    let w = reddysim.sim.expr_width(design, rhs)
+                    "((($r) & ${mask_hex(w)}) == ${mask_hex(w)} ? 0ULL : 1ULL)"
+                },
+                .RedNor => "(($r) != 0ULL ? 0ULL : 1ULL)",
+                .RedXnor => "((uint64_t)((__builtin_popcountll($r) & 1) ^ 1))",
             }
         },
         .Binary { op, lhs, rhs } => {
@@ -70,6 +90,8 @@ priv fn emit_expr_c(design: reddysim.elab.FlatDesign, id: u64, state_prefix: str
                 .BitAnd => "&",
                 .BitOr => "|",
                 .BitXor => "^",
+                .BitXnor => "^",
+                .Pow => "*",
                 .LogAnd => "&&",
                 .LogOr => "||",
                 .Shl | .Ashl => "<<",
@@ -83,6 +105,8 @@ priv fn emit_expr_c(design: reddysim.elab.FlatDesign, id: u64, state_prefix: str
             }
             if op is .Div { "(($b) == 0ULL ? 0ULL : (($a) / ($b)))" }
             else if op is .Mod { "(($b) == 0ULL ? 0ULL : (($a) % ($b)))" }
+            else if op is .BitXnor { "(~(($a) ^ ($b)))" }
+            else if op is .Pow { "({ uint64_t _r=1,_b=($a),_e=($b); while(_e){if(_e&1)_r*=_b;_b*=_b;_e>>=1;} _r; })" }
             else { "(($a) $op_s ($b))" }
         },
         .Ternary { cond, then_e, else_e } => {
@@ -175,6 +199,55 @@ priv fn emit_stmt_c(design: reddysim.elab.FlatDesign, id: u64, rhs_prefix: str, 
             out.push("${indent}}\n")
             move out
         },
+        .For { init, cond, step, body, .. } => {
+            let next_in = indent.clone()
+            next_in.push("    ")
+            let out = emit_stmt_c(design, init, rhs_prefix, dst_prefix, indent)
+            out.push("${indent}while (${emit_expr_c(design, cond, rhs_prefix)}) {\n")
+            out.push(emit_stmt_c(design, body, rhs_prefix, dst_prefix, next_in))
+            out.push(emit_stmt_c(design, step, rhs_prefix, dst_prefix, next_in))
+            out.push("${indent}}\n")
+            move out
+        },
+        .While { cond, body, .. } => {
+            let next_in = indent.clone()
+            next_in.push("    ")
+            let out = "${indent}while (${emit_expr_c(design, cond, rhs_prefix)}) {\n"
+            out.push(emit_stmt_c(design, body, rhs_prefix, dst_prefix, next_in))
+            out.push("${indent}}\n")
+            move out
+        },
+        .Repeat { count, body, .. } => {
+            let next_in = indent.clone()
+            next_in.push("    ")
+            let out = "${indent}for (uint64_t __rep = 0; __rep < (uint64_t)(${emit_expr_c(design, count, rhs_prefix)}); __rep++) {\n"
+            out.push(emit_stmt_c(design, body, rhs_prefix, dst_prefix, next_in))
+            out.push("${indent}}\n")
+            move out
+        },
+        .Assert { cond, has_else, else_s, line, .. } => {
+            let next_in = indent.clone()
+            next_in.push("    ")
+            let out = "${indent}if (!(${emit_expr_c(design, cond, rhs_prefix)})) {\n"
+            out.push("${next_in}fprintf(stderr, \"[ASSERT FAIL] line $line\\n\");\n")
+            if has_else { out.push(emit_stmt_c(design, else_s, rhs_prefix, dst_prefix, next_in)) }
+            out.push("${indent}}\n")
+            move out
+        },
+        .SysTask { name, args, .. } => {
+            if (name == "$$display" || name == "$$write" || name == "$$info") && args.len() >= 1 {
+                let ca: Vec<str> = []
+                for a in args { ca.push(emit_expr_c(design, a, rhs_prefix)) }
+                let joined = std.text.join(ca, ", ")
+                if name == "$$write" { "${indent}printf($joined);\n" }
+                else { "${indent}printf($joined); printf(\"\\n\");\n" }
+            } else {
+                ""
+            }
+        },
+        .Finish { code, is_fatal, .. } => {
+            if is_fatal { "${indent}return 1;\n" } else { "${indent}return ${code};\n" }
+        },
     }
 }
 
@@ -194,10 +267,16 @@ typedef struct {
 """
     for sig in design.signals {
         let sn = sanitize_ident(sig.name)
-        hdr.push("    ${c_type_for_width(sig.width)} $sn; // width=${sig.width}\n")
+        if sig.is_array {
+            let depth = if sig.arr_hi >= sig.arr_lo { (sig.arr_hi - sig.arr_lo) + 1 } else { 1 }
+            hdr.push("    ${c_type_for_width(sig.width)} $sn[$depth]; // array width=${sig.width}\n")
+        } else {
+            hdr.push("    ${c_type_for_width(sig.width)} $sn; // width=${sig.width}\n")
+        }
     }
     hdr.push("    // Previous values for edge detection\n")
     for sig in design.signals {
+        if sig.is_array { continue }
         let sn = sanitize_ident(sig.name)
         hdr.push("    ${c_type_for_width(sig.width)} __prev_$sn;\n")
     }
@@ -210,6 +289,7 @@ typedef struct {
     let src = """
 // Generated by reddysim — C model implementation for module ${design.top_name}
 #include "$cls.h"
+#include <stdio.h>
 #include <string.h>
 
 void ${cls}_init($cls* dut) {
