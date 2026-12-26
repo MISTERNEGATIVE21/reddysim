@@ -1,0 +1,701 @@
+namespace reddysim.parser
+
+pub struct Parser {
+    tokens: Vec<reddysim.ast.Token>,
+    pos: u64,
+    diags: Vec<reddysim.ast.Diag>,
+    ast: reddysim.ast.DesignAst,
+}
+
+pub fn parse_source(src: str) -> (reddysim.ast.DesignAst, Vec<reddysim.ast.Diag>) {
+    let (tokens, lex_diags) = reddysim.lexer.tokenize(src)
+    let p = Parser {
+        tokens,
+        pos: 0,
+        diags: lex_diags,
+        ast: reddysim.ast.DesignAst.new(),
+    }
+    while !p.at(.Eof) {
+        if p.at(.KwModule) {
+            let m = p.parse_module()
+            p.ast.modules.push(move m)
+        } else {
+            let t = p.peek()
+            p.diags.push(reddysim.ast.diag_err(t.line, t.col, "expected 'module', found '${t.text}'"))
+            p.pos += 1
+        }
+    }
+    (move p.ast, move p.diags)
+}
+
+pub fn parse_sources(sources: [str]) -> (reddysim.ast.DesignAst, Vec<reddysim.ast.Diag>) {
+    let combined = ""
+    for s in sources {
+        combined.push(s)
+        combined.push("\n")
+    }
+    parse_source(combined)
+}
+
+priv fn Parser.peek(p: Parser) -> reddysim.ast.Token {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].clone() }
+    else { reddysim.ast.Token { kind: .Eof, text: "", line: 0, col: 0 } }
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> reddysim.ast.TokKind {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+
+priv fn Parser.at(p: Parser, kind: reddysim.ast.TokKind) -> bool {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].kind == kind } else { kind == .Eof }
+}
+
+priv fn Parser.advance(mut p: Parser) -> reddysim.ast.Token {
+    let t = p.peek()
+    if p.pos < p.tokens.len() { p.pos += 1 }
+    move t
+}
+
+priv fn Parser.eat(mut p: Parser, kind: reddysim.ast.TokKind) -> bool {
+    if p.at(kind) { p.pos += 1; true } else { false }
+}
+
+priv fn Parser.expect(mut p: Parser, kind: reddysim.ast.TokKind, what: str) -> reddysim.ast.Token {
+    if p.at(kind) {
+        p.advance()
+    } else {
+        let t = p.peek()
+        p.diags.push(reddysim.ast.diag_err(t.line, t.col, "expected $what, found '${t.text}'"))
+        move t
+    }
+}
+
+priv fn eval_const_simple(ast: reddysim.ast.DesignAst, id: u64, params: [reddysim.ast.ParamDecl]) -> u64 {
+    match ast.exprs[id] {
+        .Num(lit) => lit.value,
+        .Ident(name) => {
+            for pr in params {
+                if pr.name == name {
+                    return eval_const_simple(ast, pr.value_expr, params)
+                }
+            }
+            0
+        },
+        .Unary { op, rhs } => {
+            let v = eval_const_simple(ast, rhs, params)
+            match op {
+                .Pos => v,
+                .Neg => 0u64 - v,
+                .BitNot => ~v,
+                .LogNot => if v == 0 { 1 } else { 0 },
+                _ => v,
+            }
+        },
+        .Binary { op, lhs, rhs } => {
+            let a = eval_const_simple(ast, lhs, params)
+            let b = eval_const_simple(ast, rhs, params)
+            match op {
+                .Add => a + b,
+                .Sub => a - b,
+                .Mul => a * b,
+                .Div => if b == 0 { 0 } else { a / b },
+                .Mod => if b == 0 { 0 } else { a % b },
+                .BitAnd => a & b,
+                .BitOr => a | b,
+                .BitXor => a ^ b,
+                .Shl | .Ashl => if b >= 64 { 0 } else { a << b },
+                .Shr | .Ashr => if b >= 64 { 0 } else { a >> b },
+                _ => 0,
+            }
+        },
+        _ => 0,
+    }
+}
+
+priv fn Parser.parse_range(mut p: Parser, params: [reddysim.ast.ParamDecl]) -> (bool, u64, u64) {
+    if !p.eat(.LBracket) {
+        return (false, 0, 0)
+    }
+    let msb_e = p.parse_expr()
+    let msb = eval_const_simple(p.ast, msb_e, params)
+    let lsb: u64 = msb
+    if p.eat(.Colon) {
+        let lsb_e = p.parse_expr()
+        lsb = eval_const_simple(p.ast, lsb_e, params)
+    }
+    let _ = p.expect(.RBracket, "']'")
+    (true, msb, lsb)
+}
+
+priv fn upsert_net(mut nets: Vec<reddysim.ast.NetDecl>, move decl: reddysim.ast.NetDecl) {
+    for n in mut nets {
+        if n.name == decl.name {
+            if n.dir is .Internal { n.dir = decl.dir }
+            if decl.kind is .Reg { n.kind = .Reg }
+            if decl.kind is .Logic && n.kind is .Wire { n.kind = .Logic }
+            if decl.is_signed { n.is_signed = true }
+            if decl.msb != 0 || decl.lsb != 0 {
+                n.msb = decl.msb
+                n.lsb = decl.lsb
+            }
+            return
+        }
+    }
+    nets.push(move decl)
+}
+
+priv fn Parser.parse_module(mut p: Parser) -> reddysim.ast.Module {
+    let mod_tok = p.expect(.KwModule, "'module'")
+    let name_tok = p.expect(.Ident, "module name")
+    let m = reddysim.ast.Module {
+        name: name_tok.text,
+        params: [],
+        nets: [],
+        assigns: [],
+        always_blocks: [],
+        insts: [],
+        line: mod_tok.line,
+    }
+
+    // Optional #(parameter ...)
+    if p.eat(.Hash) {
+        let _ = p.expect(.LParen, "'('")
+        while !p.at(.RParen) && !p.at(.Eof) {
+            let _ = p.eat(.KwParameter) || p.eat(.KwLocalparam)
+            let _ = p.eat(.KwInteger) || p.eat(.KwLogic)
+            let _ = p.eat(.KwSigned)
+            let _ = p.parse_range(m.params)
+            let pname = p.expect(.Ident, "parameter name")
+            let _ = p.expect(.Eq, "'='")
+            let pval = p.parse_expr()
+            m.params.push(reddysim.ast.ParamDecl { name: pname.text, value_expr: pval, line: pname.line })
+            let _ = p.eat(.Comma)
+        }
+        let _ = p.expect(.RParen, "')'")
+    }
+
+    // Optional port list (...)
+    if p.eat(.LParen) {
+        let cur_dir: reddysim.ast.PortDir = .Internal
+        let cur_kind: reddysim.ast.NetKind = .Wire
+        let cur_signed = false
+        let cur_msb: u64 = 0
+        let cur_lsb: u64 = 0
+
+        while !p.at(.RParen) && !p.at(.Eof) {
+            let saw_qual = false
+            if p.eat(.KwInput) { cur_dir = .Input; cur_kind = .Wire; cur_signed = false; cur_msb = 0; cur_lsb = 0; saw_qual = true }
+            else if p.eat(.KwOutput) { cur_dir = .Output; cur_kind = .Wire; cur_signed = false; cur_msb = 0; cur_lsb = 0; saw_qual = true }
+            else if p.eat(.KwInout) { cur_dir = .Inout; cur_kind = .Wire; cur_signed = false; cur_msb = 0; cur_lsb = 0; saw_qual = true }
+
+            if p.eat(.KwWire) { cur_kind = .Wire; saw_qual = true }
+            else if p.eat(.KwReg) { cur_kind = .Reg; saw_qual = true }
+            else if p.eat(.KwLogic) { cur_kind = .Logic; saw_qual = true }
+
+            if p.eat(.KwSigned) { cur_signed = true; saw_qual = true }
+            let (has_r, r_msb, r_lsb) = p.parse_range(m.params)
+            if has_r { cur_msb = r_msb; cur_lsb = r_lsb }
+
+            let pn = p.expect(.Ident, "port name")
+            let net_dir = if saw_qual || !(cur_dir is .Internal) { cur_dir } else { reddysim.ast.PortDir.Internal }
+            let decl = reddysim.ast.NetDecl {
+                name: pn.text,
+                dir: net_dir,
+                kind: cur_kind,
+                is_signed: cur_signed,
+                msb: cur_msb,
+                lsb: cur_lsb,
+                line: pn.line,
+            }
+            upsert_net(mut m.nets, move decl)
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.expect(.RParen, "')'")
+    }
+    let _ = p.expect(.Semi, "';'")
+
+    // Module body items
+    while !p.at(.KwEndmodule) && !p.at(.Eof) {
+        p.parse_module_item(mut m)
+    }
+    let _ = p.expect(.KwEndmodule, "'endmodule'")
+    move m
+}
+
+priv fn Parser.parse_module_item(mut p: Parser, mut m: reddysim.ast.Module) {
+    if p.at(.KwParameter) || p.at(.KwLocalparam) {
+        let _ = p.advance()
+        let _ = p.eat(.KwInteger) || p.eat(.KwLogic)
+        let _ = p.eat(.KwSigned)
+        let _ = p.parse_range(m.params)
+        while !p.at(.Semi) && !p.at(.Eof) {
+            let pname = p.expect(.Ident, "parameter name")
+            let _ = p.expect(.Eq, "'='")
+            let pval = p.parse_expr()
+            m.params.push(reddysim.ast.ParamDecl { name: pname.text, value_expr: pval, line: pname.line })
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.expect(.Semi, "';'")
+        return
+    }
+
+    if p.at(.KwInput) || p.at(.KwOutput) || p.at(.KwInout) || p.at(.KwWire) || p.at(.KwReg) || p.at(.KwLogic) || p.at(.KwInteger) {
+        let dir: reddysim.ast.PortDir = if p.eat(.KwInput) { .Input }
+            else if p.eat(.KwOutput) { .Output }
+            else if p.eat(.KwInout) { .Inout }
+            else { .Internal }
+        let kind: reddysim.ast.NetKind = if p.eat(.KwReg) { .Reg }
+            else if p.eat(.KwLogic) { .Logic }
+            else if p.eat(.KwWire) { .Wire }
+            else if p.eat(.KwInteger) { .Reg }
+            else { .Wire }
+        let is_signed = p.eat(.KwSigned)
+        let (has_r, msb, lsb) = p.parse_range(m.params)
+        let final_msb = if has_r { msb } else { 0 }
+        let final_lsb = if has_r { lsb } else { 0 }
+
+        while !p.at(.Semi) && !p.at(.Eof) {
+            let nt = p.expect(.Ident, "signal name")
+            let decl = reddysim.ast.NetDecl {
+                name: nt.text.clone(),
+                dir,
+                kind,
+                is_signed,
+                msb: final_msb,
+                lsb: final_lsb,
+                line: nt.line,
+            }
+            upsert_net(mut m.nets, move decl)
+            // Optional inline continuous init: wire foo = expr;
+            if p.eat(.Eq) {
+                let rhs = p.parse_expr()
+                let lhs = reddysim.ast.simple_lvalue(nt.text.clone())
+                m.assigns.push(reddysim.ast.ContAssign { lhs, rhs, line: nt.line })
+            }
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.expect(.Semi, "';'")
+        return
+    }
+
+    if p.at(.KwAssign) {
+        let at = p.advance()
+        let lhs = p.parse_lvalue(m.params)
+        let _ = p.expect(.Eq, "'='")
+        let rhs = p.parse_expr()
+        let _ = p.expect(.Semi, "';'")
+        m.assigns.push(reddysim.ast.ContAssign { lhs, rhs, line: at.line })
+        return
+    }
+
+    if p.at(.KwAlways) || p.at(.KwAlwaysFf) || p.at(.KwAlwaysComb) {
+        let blk = p.parse_always(m.params)
+        m.always_blocks.push(move blk)
+        return
+    }
+
+    if p.at(.Ident) {
+        let inst = p.parse_inst(m.params)
+        m.insts.push(move inst)
+        return
+    }
+
+    let t = p.advance()
+    p.diags.push(reddysim.ast.diag_err(t.line, t.col, "unexpected token in module body: '${t.text}'"))
+}
+
+priv fn Parser.parse_always(mut p: Parser, params: [reddysim.ast.ParamDecl]) -> reddysim.ast.AlwaysBlock {
+    let kw = p.advance()
+    let sens: Vec<reddysim.ast.SensItem> = []
+    let kind: reddysim.ast.AlwaysKind = if kw.kind is .KwAlwaysComb {
+        .Comb
+    } else if kw.kind is .KwAlwaysFf {
+        .Seq
+    } else {
+        .Comb
+    }
+
+    if p.eat(.At) {
+        if p.eat(.Star) {
+            kind = .Comb
+        } else if p.eat(.LParen) {
+            if p.eat(.Star) {
+                kind = .Comb
+            } else {
+                let has_edge = false
+                while !p.at(.RParen) && !p.at(.Eof) {
+                    let edge: reddysim.ast.EdgeKind = if p.eat(.KwPosedge) {
+                        has_edge = true
+                        .Posedge
+                    } else if p.eat(.KwNegedge) {
+                        has_edge = true
+                        .Negedge
+                    } else {
+                        .Any
+                    }
+                    let sig = p.expect(.Ident, "sensitivity signal")
+                    sens.push(reddysim.ast.SensItem { edge, signal: sig.text })
+                    let _ = p.eat(.KwOr) || p.eat(.Comma)
+                }
+                if has_edge { kind = .Seq }
+            }
+            let _ = p.expect(.RParen, "')'")
+        }
+    }
+
+    let body = p.parse_stmt(params)
+    reddysim.ast.AlwaysBlock { kind, sens, body, line: kw.line }
+}
+
+priv fn Parser.parse_stmt(mut p: Parser, params: [reddysim.ast.ParamDecl]) -> u64 {
+    if p.eat(.Semi) {
+        return p.ast.add_stmt(.Empty)
+    }
+    if p.eat(.KwBegin) {
+        // Optional block label `: name`
+        if p.eat(.Colon) { let _ = p.expect(.Ident, "block label") }
+        let items: Vec<u64> = []
+        while !p.at(.KwEnd) && !p.at(.Eof) {
+            items.push(p.parse_stmt(params))
+        }
+        let _ = p.expect(.KwEnd, "'end'")
+        return p.ast.add_stmt(.Block(move items))
+    }
+    if p.at(.KwIf) {
+        let it = p.advance()
+        let _ = p.expect(.LParen, "'('")
+        let cond = p.parse_expr()
+        let _ = p.expect(.RParen, "')'")
+        let then_s = p.parse_stmt(params)
+        let has_else = p.eat(.KwElse)
+        let else_s = if has_else { p.parse_stmt(params) } else { 0 }
+        return p.ast.add_stmt(.If { cond, then_s, else_s, has_else, line: it.line })
+    }
+    if p.at(.KwCase) {
+        let ct = p.advance()
+        let _ = p.expect(.LParen, "'('")
+        let expr = p.parse_expr()
+        let _ = p.expect(.RParen, "')'")
+        let arms: Vec<reddysim.ast.CaseArm> = []
+        while !p.at(.KwEndcase) && !p.at(.Eof) {
+            if p.eat(.KwDefault) {
+                let _ = p.eat(.Colon)
+                let body = p.parse_stmt(params)
+                arms.push(reddysim.ast.CaseArm { matches: [], is_default: true, body })
+            } else {
+                let matches: Vec<u64> = []
+                while !p.at(.Colon) && !p.at(.Eof) {
+                    matches.push(p.parse_expr())
+                    if !p.eat(.Comma) { break }
+                }
+                let _ = p.expect(.Colon, "':'")
+                let body = p.parse_stmt(params)
+                arms.push(reddysim.ast.CaseArm { matches, is_default: false, body })
+            }
+        }
+        let _ = p.expect(.KwEndcase, "'endcase'")
+        return p.ast.add_stmt(.Case { expr, arms, line: ct.line })
+    }
+    // Assignment: lhs = rhs; or lhs <= rhs;
+    let line = p.peek().line
+    let lhs = p.parse_lvalue(params)
+    let nb = if p.eat(.LtEq) { true } else {
+        let _ = p.expect(.Eq, "'=' or '<='")
+        false
+    }
+    let rhs = p.parse_expr()
+    let _ = p.expect(.Semi, "';'")
+    p.ast.add_stmt(.Assign { lhs, rhs, nonblocking: nb, line })
+}
+
+priv fn Parser.parse_lvalue(mut p: Parser, params: [reddysim.ast.ParamDecl]) -> reddysim.ast.LValue {
+    let name_t = p.expect(.Ident, "signal name")
+    if p.eat(.LBracket) {
+        let e1 = p.parse_expr()
+        let v1 = eval_const_simple(p.ast, e1, params)
+        if p.eat(.Colon) {
+            let e2 = p.parse_expr()
+            let v2 = eval_const_simple(p.ast, e2, params)
+            let _ = p.expect(.RBracket, "']'")
+            reddysim.ast.LValue {
+                name: name_t.text,
+                has_range: true,
+                hi: v1,
+                lo: v2,
+                is_bit: false,
+                bit_idx: 0,
+                has_bit_expr: false,
+            }
+        } else {
+            let _ = p.expect(.RBracket, "']'")
+            reddysim.ast.LValue {
+                name: name_t.text,
+                has_range: false,
+                hi: 0,
+                lo: 0,
+                is_bit: true,
+                bit_idx: v1,
+                has_bit_expr: true,
+            }
+        }
+    } else {
+        reddysim.ast.simple_lvalue(name_t.text)
+    }
+}
+
+priv fn Parser.parse_inst(mut p: Parser, params: [reddysim.ast.ParamDecl]) -> reddysim.ast.ModuleInst {
+    let mod_t = p.expect(.Ident, "module type")
+    let param_overrides: Vec<reddysim.ast.ParamOverride> = []
+    if p.eat(.Hash) {
+        let _ = p.expect(.LParen, "'('")
+        while !p.at(.RParen) && !p.at(.Eof) {
+            if p.eat(.Dot) {
+                let pn = p.expect(.Ident, "parameter name")
+                let _ = p.expect(.LParen, "'('")
+                let pe = p.parse_expr()
+                let _ = p.expect(.RParen, "')'")
+                param_overrides.push(reddysim.ast.ParamOverride { name: pn.text, expr: pe })
+            } else {
+                let pe = p.parse_expr()
+                param_overrides.push(reddysim.ast.ParamOverride { name: "", expr: pe })
+            }
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.expect(.RParen, "')'")
+    }
+    let inst_t = p.expect(.Ident, "instance name")
+    let conns: Vec<reddysim.ast.PortConn> = []
+    let _ = p.expect(.LParen, "'('")
+    while !p.at(.RParen) && !p.at(.Eof) {
+        let ct = p.peek()
+        if p.eat(.Dot) {
+            let port_t = p.expect(.Ident, "port name")
+            let _ = p.expect(.LParen, "'('")
+            let expr = p.parse_expr()
+            let _ = p.expect(.RParen, "')'")
+            conns.push(reddysim.ast.PortConn { port_name: port_t.text, expr, line: ct.line })
+        } else {
+            let expr = p.parse_expr()
+            conns.push(reddysim.ast.PortConn { port_name: "", expr, line: ct.line })
+        }
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.RParen, "')'")
+    let _ = p.expect(.Semi, "';'")
+    let _ = params
+    reddysim.ast.ModuleInst { mod_name: mod_t.text, inst_name: inst_t.text, param_overrides, conns, line: mod_t.line }
+}
+
+// Expression parser with Verilog operator precedence (lowest -> highest)
+priv fn Parser.parse_expr(mut p: Parser) -> u64 {
+    p.parse_ternary()
+}
+
+priv fn Parser.parse_ternary(mut p: Parser) -> u64 {
+    let cond = p.parse_log_or()
+    if p.eat(.Question) {
+        let then_e = p.parse_expr()
+        let _ = p.expect(.Colon, "':'")
+        let else_e = p.parse_ternary()
+        p.ast.add_expr(.Ternary { cond, then_e, else_e })
+    } else {
+        cond
+    }
+}
+
+priv fn Parser.parse_log_or(mut p: Parser) -> u64 {
+    let lhs = p.parse_log_and()
+    while p.eat(.PipePipe) {
+        let rhs = p.parse_log_and()
+        lhs = p.ast.add_expr(.Binary { op: .LogOr, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn Parser.parse_log_and(mut p: Parser) -> u64 {
+    let lhs = p.parse_bit_or()
+    while p.eat(.AmpAmp) {
+        let rhs = p.parse_bit_or()
+        lhs = p.ast.add_expr(.Binary { op: .LogAnd, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn Parser.parse_bit_or(mut p: Parser) -> u64 {
+    let lhs = p.parse_bit_xor()
+    while p.eat(.Pipe) {
+        let rhs = p.parse_bit_xor()
+        lhs = p.ast.add_expr(.Binary { op: .BitOr, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn Parser.parse_bit_xor(mut p: Parser) -> u64 {
+    let lhs = p.parse_bit_and()
+    while p.eat(.Caret) {
+        let rhs = p.parse_bit_and()
+        lhs = p.ast.add_expr(.Binary { op: .BitXor, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn Parser.parse_bit_and(mut p: Parser) -> u64 {
+    let lhs = p.parse_eq()
+    while p.eat(.Amp) {
+        let rhs = p.parse_eq()
+        lhs = p.ast.add_expr(.Binary { op: .BitAnd, lhs, rhs })
+    }
+    lhs
+}
+
+priv fn Parser.parse_eq(mut p: Parser) -> u64 {
+    let lhs = p.parse_rel()
+    loop {
+        if p.eat(.EqEq) || p.eat(.EqEqEq) {
+            let rhs = p.parse_rel()
+            lhs = p.ast.add_expr(.Binary { op: .Eq, lhs, rhs })
+        } else if p.eat(.BangEq) || p.eat(.BangEqEq) {
+            let rhs = p.parse_rel()
+            lhs = p.ast.add_expr(.Binary { op: .Neq, lhs, rhs })
+        } else {
+            break lhs
+        }
+    }
+}
+
+priv fn Parser.parse_rel(mut p: Parser) -> u64 {
+    let lhs = p.parse_shift()
+    loop {
+        if p.eat(.Lt) {
+            let rhs = p.parse_shift()
+            lhs = p.ast.add_expr(.Binary { op: .Lt, lhs, rhs })
+        } else if p.eat(.LtEq) {
+            let rhs = p.parse_shift()
+            lhs = p.ast.add_expr(.Binary { op: .Le, lhs, rhs })
+        } else if p.eat(.Gt) {
+            let rhs = p.parse_shift()
+            lhs = p.ast.add_expr(.Binary { op: .Gt, lhs, rhs })
+        } else if p.eat(.GtEq) {
+            let rhs = p.parse_shift()
+            lhs = p.ast.add_expr(.Binary { op: .Ge, lhs, rhs })
+        } else {
+            break lhs
+        }
+    }
+}
+
+priv fn Parser.parse_shift(mut p: Parser) -> u64 {
+    let lhs = p.parse_add()
+    loop {
+        if p.eat(.LtLt) {
+            let rhs = p.parse_add()
+            lhs = p.ast.add_expr(.Binary { op: .Shl, lhs, rhs })
+        } else if p.eat(.LtLtLt) {
+            let rhs = p.parse_add()
+            lhs = p.ast.add_expr(.Binary { op: .Ashl, lhs, rhs })
+        } else if p.eat(.GtGt) {
+            let rhs = p.parse_add()
+            lhs = p.ast.add_expr(.Binary { op: .Shr, lhs, rhs })
+        } else if p.eat(.GtGtGt) {
+            let rhs = p.parse_add()
+            lhs = p.ast.add_expr(.Binary { op: .Ashr, lhs, rhs })
+        } else {
+            break lhs
+        }
+    }
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> u64 {
+    let lhs = p.parse_mul()
+    loop {
+        if p.eat(.Plus) {
+            let rhs = p.parse_mul()
+            lhs = p.ast.add_expr(.Binary { op: .Add, lhs, rhs })
+        } else if p.eat(.Minus) {
+            let rhs = p.parse_mul()
+            lhs = p.ast.add_expr(.Binary { op: .Sub, lhs, rhs })
+        } else {
+            break lhs
+        }
+    }
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> u64 {
+    let lhs = p.parse_unary()
+    loop {
+        if p.eat(.Star) {
+            let rhs = p.parse_unary()
+            lhs = p.ast.add_expr(.Binary { op: .Mul, lhs, rhs })
+        } else if p.eat(.Slash) {
+            let rhs = p.parse_unary()
+            lhs = p.ast.add_expr(.Binary { op: .Div, lhs, rhs })
+        } else if p.eat(.Percent) {
+            let rhs = p.parse_unary()
+            lhs = p.ast.add_expr(.Binary { op: .Mod, lhs, rhs })
+        } else {
+            break lhs
+        }
+    }
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> u64 {
+    if p.eat(.Plus) { let r = p.parse_unary(); return p.ast.add_expr(.Unary { op: .Pos, rhs: r }) }
+    if p.eat(.Minus) { let r = p.parse_unary(); return p.ast.add_expr(.Unary { op: .Neg, rhs: r }) }
+    if p.eat(.Tilde) { let r = p.parse_unary(); return p.ast.add_expr(.Unary { op: .BitNot, rhs: r }) }
+    if p.eat(.Bang) { let r = p.parse_unary(); return p.ast.add_expr(.Unary { op: .LogNot, rhs: r }) }
+    if p.eat(.Amp) { let r = p.parse_unary(); return p.ast.add_expr(.Unary { op: .RedAnd, rhs: r }) }
+    if p.eat(.Pipe) { let r = p.parse_unary(); return p.ast.add_expr(.Unary { op: .RedOr, rhs: r }) }
+    if p.eat(.Caret) { let r = p.parse_unary(); return p.ast.add_expr(.Unary { op: .RedXor, rhs: r }) }
+    p.parse_primary()
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> u64 {
+    if p.at(.Number) {
+        let t = p.advance()
+        let lit = reddysim.ast.parse_verilog_num(t.text)
+        return p.ast.add_expr(.Num(lit))
+    }
+    if p.eat(.LParen) {
+        let e = p.parse_expr()
+        let _ = p.expect(.RParen, "')'")
+        return e
+    }
+    if p.eat(.LBrace) {
+        let first = p.parse_expr()
+        // Check for replication: {count{elem}}
+        if p.eat(.LBrace) {
+            let elem = p.parse_expr()
+            let _ = p.expect(.RBrace, "'}'")
+            let _ = p.expect(.RBrace, "'}'")
+            let count = eval_const_simple(p.ast, first, [])
+            return p.ast.add_expr(.Repeat { count, elem })
+        }
+        let items: Vec<u64> = [first]
+        while p.eat(.Comma) {
+            items.push(p.parse_expr())
+        }
+        let _ = p.expect(.RBrace, "'}'")
+        return p.ast.add_expr(.Concat(move items))
+    }
+    if p.at(.Ident) {
+        let t = p.advance()
+        if p.eat(.LBracket) {
+            let e1 = p.parse_expr()
+            if p.eat(.Colon) {
+                let e2 = p.parse_expr()
+                let _ = p.expect(.RBracket, "']'")
+                let hi = eval_const_simple(p.ast, e1, [])
+                let lo = eval_const_simple(p.ast, e2, [])
+                return p.ast.add_expr(.PartSelect { name: t.text, hi, lo })
+            } else {
+                let _ = p.expect(.RBracket, "']'")
+                return p.ast.add_expr(.BitSelect { name: t.text, idx: e1 })
+            }
+        }
+        return p.ast.add_expr(.Ident(t.text))
+    }
+    let bad = p.advance()
+    p.diags.push(reddysim.ast.diag_err(bad.line, bad.col, "expected expression, found '${bad.text}'"))
+    p.ast.add_expr(.Num(reddysim.ast.NumLit { value: 0, width: 1, sized: false, has_xz: false }))
+}

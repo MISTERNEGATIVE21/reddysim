@@ -1,0 +1,271 @@
+namespace reddysim.lexer
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 36u8 // '$'
+}
+
+priv fn is_num_char(b: u8) -> bool {
+    is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        || b == 95u8 || b == 39u8 // '_' '\''
+        || b == 104u8 || b == 72u8 || b == 98u8 || b == 66u8
+        || b == 111u8 || b == 79u8 || b == 100u8 || b == 68u8
+        || b == 115u8 || b == 83u8 || b == 120u8 || b == 88u8
+        || b == 122u8 || b == 90u8 || b == 63u8
+}
+
+priv fn keyword_kind(word: str) -> reddysim.ast.TokKind {
+    match word {
+        "module" => .KwModule,
+        "endmodule" => .KwEndmodule,
+        "input" => .KwInput,
+        "output" => .KwOutput,
+        "inout" => .KwInout,
+        "wire" => .KwWire,
+        "reg" => .KwReg,
+        "logic" => .KwLogic,
+        "signed" => .KwSigned,
+        "parameter" => .KwParameter,
+        "localparam" => .KwLocalparam,
+        "assign" => .KwAssign,
+        "always" => .KwAlways,
+        "always_ff" => .KwAlwaysFf,
+        "always_comb" => .KwAlwaysComb,
+        "posedge" => .KwPosedge,
+        "negedge" => .KwNegedge,
+        "or" => .KwOr,
+        "begin" => .KwBegin,
+        "end" => .KwEnd,
+        "if" => .KwIf,
+        "else" => .KwElse,
+        "case" => .KwCase,
+        "default" => .KwDefault,
+        "endcase" => .KwEndcase,
+        "integer" => .KwInteger,
+        _ => .Ident,
+    }
+}
+
+pub fn tokenize(src: str) -> (Vec<reddysim.ast.Token>, Vec<reddysim.ast.Diag>) {
+    let tokens: Vec<reddysim.ast.Token> = []
+    let diags: Vec<reddysim.ast.Diag> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+
+    while i < n {
+        let b = src.byte(i)
+        // Whitespace
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            i += 1
+            col += 1
+            continue
+        }
+        if b == 10u8 {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+        // Line comment // or preprocessor directive `timescale etc. (skip to EOL)
+        if b == 47u8 && (i + 1) < n && src.byte(i + 1) == 47u8 {
+            while i < n && src.byte(i) != 10u8 { i += 1 }
+            continue
+        }
+        if b == 96u8 { // '`' directive like `timescale, `default_nettype
+            while i < n && src.byte(i) != 10u8 { i += 1 }
+            continue
+        }
+        // Block comment /* ... */
+        if b == 47u8 && (i + 1) < n && src.byte(i + 1) == 42u8 {
+            let start_line = line
+            let start_col = col
+            i += 2
+            col += 2
+            let closed = false
+            while (i + 1) < n {
+                if src.byte(i) == 42u8 && src.byte(i + 1) == 47u8 {
+                    i += 2
+                    col += 2
+                    closed = true
+                    break
+                }
+                if src.byte(i) == 10u8 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+                i += 1
+            }
+            if !closed {
+                diags.push(reddysim.ast.diag_err(start_line, start_col, "unterminated block comment"))
+            }
+            continue
+        }
+        // String literal
+        if b == 34u8 {
+            let start = i
+            let sl = line
+            let sc = col
+            i += 1
+            col += 1
+            while i < n && src.byte(i) != 34u8 {
+                if src.byte(i) == 92u8 && (i + 1) < n {
+                    i += 2
+                    col += 2
+                } else {
+                    if src.byte(i) == 10u8 { line += 1; col = 1 } else { col += 1 }
+                    i += 1
+                }
+            }
+            if i < n { i += 1; col += 1 }
+            let text = src[start..i].clone()
+            tokens.push(reddysim.ast.Token { kind: .StringLit, text, line: sl, col: sc })
+            continue
+        }
+        // Identifier or keyword
+        if is_alpha(b) {
+            let start = i
+            let sl = line
+            let sc = col
+            while i < n && is_alnum(src.byte(i)) {
+                i += 1
+                col += 1
+            }
+            let text = src[start..i].clone()
+            let kind = keyword_kind(text)
+            tokens.push(reddysim.ast.Token { kind, text, line: sl, col: sc })
+            continue
+        }
+        // Unsized SV literal '0 or '1 or 'b...
+        if b == 39u8 && (i + 1) < n {
+            let next_b = src.byte(i + 1)
+            if is_num_char(next_b) {
+                let start = i
+                let sl = line
+                let sc = col
+                i += 1
+                col += 1
+                while i < n && is_num_char(src.byte(i)) && src.byte(i) != 39u8 {
+                    i += 1
+                    col += 1
+                }
+                let text = src[start..i].clone()
+                tokens.push(reddysim.ast.Token { kind: .Number, text, line: sl, col: sc })
+                continue
+            }
+        }
+        // Number literal (decimal or sized Verilog literal)
+        if is_digit(b) {
+            let start = i
+            let sl = line
+            let sc = col
+            let seen_quote = false
+            while i < n {
+                let cb = src.byte(i)
+                if cb == 39u8 && !seen_quote {
+                    seen_quote = true
+                    i += 1
+                    col += 1
+                } else if seen_quote && is_num_char(cb) && cb != 39u8 {
+                    i += 1
+                    col += 1
+                } else if !seen_quote && (is_digit(cb) || cb == 95u8) {
+                    i += 1
+                    col += 1
+                } else {
+                    break
+                }
+            }
+            let text = src[start..i].clone()
+            tokens.push(reddysim.ast.Token { kind: .Number, text, line: sl, col: sc })
+            continue
+        }
+
+        // Operators and punctuation (longest match first)
+        let sl = line
+        let sc = col
+        let b2 = if (i + 1) < n { src.byte(i + 1) } else { 0u8 }
+        let b3 = if (i + 2) < n { src.byte(i + 2) } else { 0u8 }
+
+        // 3-char operators
+        if b == 61u8 && b2 == 61u8 && b3 == 61u8 { // ===
+            tokens.push(reddysim.ast.Token { kind: .EqEqEq, text: "===", line: sl, col: sc })
+            i += 3; col += 3; continue
+        }
+        if b == 33u8 && b2 == 61u8 && b3 == 61u8 { // !==
+            tokens.push(reddysim.ast.Token { kind: .BangEqEq, text: "!==", line: sl, col: sc })
+            i += 3; col += 3; continue
+        }
+        if b == 60u8 && b2 == 60u8 && b3 == 60u8 { // <<<
+            tokens.push(reddysim.ast.Token { kind: .LtLtLt, text: "<<<", line: sl, col: sc })
+            i += 3; col += 3; continue
+        }
+        if b == 62u8 && b2 == 62u8 && b3 == 62u8 { // >>>
+            tokens.push(reddysim.ast.Token { kind: .GtGtGt, text: ">>>", line: sl, col: sc })
+            i += 3; col += 3; continue
+        }
+
+        // 2-char operators
+        if b == 61u8 && b2 == 61u8 { tokens.push(reddysim.ast.Token { kind: .EqEq, text: "==", line: sl, col: sc }); i += 2; col += 2; continue }
+        if b == 33u8 && b2 == 61u8 { tokens.push(reddysim.ast.Token { kind: .BangEq, text: "!=", line: sl, col: sc }); i += 2; col += 2; continue }
+        if b == 60u8 && b2 == 61u8 { tokens.push(reddysim.ast.Token { kind: .LtEq, text: "<=", line: sl, col: sc }); i += 2; col += 2; continue }
+        if b == 60u8 && b2 == 60u8 { tokens.push(reddysim.ast.Token { kind: .LtLt, text: "<<", line: sl, col: sc }); i += 2; col += 2; continue }
+        if b == 62u8 && b2 == 61u8 { tokens.push(reddysim.ast.Token { kind: .GtEq, text: ">=", line: sl, col: sc }); i += 2; col += 2; continue }
+        if b == 62u8 && b2 == 62u8 { tokens.push(reddysim.ast.Token { kind: .GtGt, text: ">>", line: sl, col: sc }); i += 2; col += 2; continue }
+        if b == 38u8 && b2 == 38u8 { tokens.push(reddysim.ast.Token { kind: .AmpAmp, text: "&&", line: sl, col: sc }); i += 2; col += 2; continue }
+        if b == 124u8 && b2 == 124u8 { tokens.push(reddysim.ast.Token { kind: .PipePipe, text: "||", line: sl, col: sc }); i += 2; col += 2; continue }
+
+        // 1-char tokens
+        let kind: reddysim.ast.TokKind = match b {
+            40u8 => .LParen,
+            41u8 => .RParen,
+            91u8 => .LBracket,
+            93u8 => .RBracket,
+            123u8 => .LBrace,
+            125u8 => .RBrace,
+            44u8 => .Comma,
+            59u8 => .Semi,
+            58u8 => .Colon,
+            46u8 => .Dot,
+            64u8 => .At,
+            35u8 => .Hash,
+            63u8 => .Question,
+            36u8 => .Dollar,
+            61u8 => .Eq,
+            33u8 => .Bang,
+            60u8 => .Lt,
+            62u8 => .Gt,
+            43u8 => .Plus,
+            45u8 => .Minus,
+            42u8 => .Star,
+            47u8 => .Slash,
+            37u8 => .Percent,
+            38u8 => .Amp,
+            124u8 => .Pipe,
+            94u8 => .Caret,
+            126u8 => .Tilde,
+            _ => .Eof,
+        }
+        let ch_text = src[i..(i + 1)].clone()
+        if kind is .Eof {
+            diags.push(reddysim.ast.diag_err(sl, sc, "unexpected character '$ch_text'"))
+        } else {
+            tokens.push(reddysim.ast.Token { kind, text: ch_text, line: sl, col: sc })
+        }
+        i += 1
+        col += 1
+    }
+
+    tokens.push(reddysim.ast.Token { kind: .Eof, text: "", line, col })
+    (move tokens, move diags)
+}

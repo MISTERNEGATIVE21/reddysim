@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/reddysim
+/blood_verilator
+obj_reddysim/
+obj_bvl/
+*_bvl_obj/
+*.vcd
+V*.blood

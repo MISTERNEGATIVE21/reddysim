@@ -1,0 +1,377 @@
+namespace reddysim
+
+priv fn usage() -> str {
+    """
+    REDDY SIM — Verilog/SystemVerilog simulation engine & waveform viewer written in Blood (Blood-red + Eddy current)
+
+    Usage: reddysim [command] <file...> [options]
+
+    Run `reddysim` with no arguments (or `reddysim tui`) to launch the interactive TUI.
+
+    Commands:
+      tui         Open interactive file launcher & simulator TUI
+      lint        Parse, elaborate, detect undeclared nets & combinational loops
+      info        Print flattened hierarchy, ports, signals, clocks, topo schedule
+      sim         Run built-in cycle-accurate simulator (with optional VCD, --wave & stimulus)
+      wave        Open built-in Surfer-style waveform viewer (.vcd or .v files)
+      emit-c      Generate Verilator-style V<top>.h + V<top>.c + V<top>_main.c
+      emit-blood  Generate pure Blood V<top>.blood simulation model
+      compile     Generate C model and compile to a native executable via clang
+
+    Options:
+      --top NAME        Explicit top module name
+      --cycles N        Number of clock cycles for sim/compile (default: 16)
+      --clk NAME        Clock signal name (default: auto-detect)
+      --rst NAME        Active-low reset signal name (default: rst_n if present)
+      --vcd FILE.vcd    Write IEEE 1364 VCD waveform dump
+      --wave            Show waveform viewer after sim
+      --static          Render waveform snapshot directly to stdout (non-interactive)
+      --no-color        Disable ANSI colors in waveform viewer
+      --width N         Viewport width in columns for static waveform (default: 100)
+      --stim FILE.stim  Run stimulus script (set/eval/tick/check/print)
+      -o PATH           Output directory (emit-c) or file (emit-blood, compile)
+      -h, --help        Show this help
+    """
+}
+
+pub struct Opts {
+    cmd: str = "",
+    files: Vec<str> = [],
+    top: str = "",
+    cycles: u64 = 16,
+    clk: str = "",
+    rst: str = "",
+    vcd: str = "",
+    stim: str = "",
+    out: str = "",
+    show_wave: bool = false,
+    static_wave: bool = false,
+    no_color: bool = false,
+    width: u64 = 100,
+    help: bool = false,
+}
+
+priv fn parse_opts(args: Vec<str>) -> Opts fails { reddysim.ast.Diag } {
+    let o = Opts {}
+    if args.len() == 0 {
+        o.help = true
+        return move o
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { o.help = true; return move o }
+        else if a == "--top" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --top value") }; o.top = args[i].clone() }
+        else if a == "--cycles" {
+            i += 1
+            if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --cycles value") }
+            o.cycles = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => { fail reddysim.ast.diag_err(0, 0, "invalid --cycles number") } }
+        }
+        else if a == "--clk" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --clk value") }; o.clk = args[i].clone() }
+        else if a == "--rst" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --rst value") }; o.rst = args[i].clone() }
+        else if a == "--vcd" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --vcd value") }; o.vcd = args[i].clone() }
+        else if a == "--wave" { o.show_wave = true }
+        else if a == "--static" { o.static_wave = true }
+        else if a == "--no-color" { o.no_color = true }
+        else if a == "--width" {
+            i += 1
+            if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --width value") }
+            o.width = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => { fail reddysim.ast.diag_err(0, 0, "invalid --width number") } }
+        }
+        else if a == "--stim" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --stim value") }; o.stim = args[i].clone() }
+        else if a == "-o" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing -o value") }; o.out = args[i].clone() }
+        else if o.cmd == "" { o.cmd = a.clone() }
+        else { o.files.push(a.clone()) }
+        i += 1
+    }
+    move o
+}
+
+priv fn load_design(opts: Opts) -> reddysim.elab.FlatDesign needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let sources: Vec<str> = []
+    for f in opts.files {
+        sources.push(std.sys.Fs.read_text(f)?)
+    }
+    let (ast, parse_diags) = reddysim.parser.parse_sources(sources)
+    reddysim.elab.elaborate(move ast, opts.top, move parse_diags)
+}
+
+priv fn print_diags(design: reddysim.elab.FlatDesign) needs { std.sys.Stdio } {
+    for d in design.diags {
+        std.sys.Stdio.eprintln(reddysim.ast.format_diag(d))
+    }
+}
+
+priv fn format_info(design: reddysim.elab.FlatDesign) -> str {
+    let out = "Top module: ${design.top_name}\n"
+    out.push("Signals (${design.signals.len()}):\n")
+    for s in design.signals {
+        let dir = match s.dir { .Input => "input ", .Output => "output", .Inout => "inout ", .Internal => "local " }
+        let kind = match s.kind { .Wire => "wire ", .Reg => "reg  ", .Logic => "logic" }
+        out.push("  $dir $kind [${s.msb}:${s.lsb}] ${s.name} (${s.width}b)\n")
+    }
+    out.push("Clocks: ${design.clocks.len()}\n")
+    for c in design.clocks { out.push("  posedge $c\n") }
+    out.push("Scheduled combinational nodes: ${design.comb_order.len()}\n")
+    out.push("Sequential blocks: ${design.seq_blocks.len()}\n")
+    move out
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let opts = try {
+        parse_opts(args)?
+    } catch {
+        reddysim.ast.Diag { msg, .. } => {
+            std.sys.Stdio.eprintln("reddysim: $msg")
+            return 2
+        },
+    }
+    if opts.help {
+        try { std.sys.Stdio.write_out(usage())? } catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
+    }
+    if opts.cmd == "" || opts.cmd == "tui" {
+        if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+            try {
+                reddysim.tui.run_launcher(!opts.no_color)?
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("reddysim: TUI error on $path")
+                    return 1
+                },
+            }
+            return 0
+        }
+        try { std.sys.Stdio.write_out(usage())? } catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
+    }
+    if opts.files.len() == 0 {
+        std.sys.Stdio.eprintln("reddysim: no input files provided")
+        return 2
+    }
+
+    if opts.cmd == "wave" {
+        let first = opts.files[0]
+        let use_color = !opts.no_color
+        let wave_data = if first.ends_with(".vcd") {
+            let vcd_text = try { std.sys.Fs.read_text(first)? } catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: cannot read $path"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("reddysim: VCD is not valid UTF-8"); return 1 },
+            }
+            reddysim.vcd.parse_vcd(vcd_text, first.clone())
+        } else {
+            let design = try { load_design(opts)? } catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: cannot read $path"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("reddysim: input file is not valid UTF-8"); return 1 },
+            }
+            print_diags(design)
+            if design.has_errors() { return 1 }
+            let clk = if opts.clk != "" { opts.clk.clone() } else if design.clocks.len() > 0 { design.clocks[0].clone() } else { "" }
+            let rst = if opts.rst != "" { opts.rst.clone() } else if design.sig_id("rst_n") is .Some(_) { "rst_n" } else { "" }
+            let st = reddysim.sim.SimState.new(design, true)
+            if opts.stim != "" {
+                let script = try { std.sys.Fs.read_text(opts.stim)? } catch {
+                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: cannot read stimulus $path"); return 1 },
+                    std.Malformed { .. } => { std.sys.Stdio.eprintln("reddysim: invalid UTF-8 in stimulus"); return 1 },
+                }
+                let _ = reddysim.sim.run_stimulus(mut st, design, script, clk)
+            } else {
+                if rst != "" { st.set(design, rst, 0) }
+                if clk != "" {
+                    for cyc in 0..opts.cycles {
+                        if rst != "" && cyc == 2 { st.set(design, rst, 1) }
+                        st.tick(design, clk)
+                    }
+                } else {
+                    st.eval(design)
+                    st.dump_vcd(design)
+                }
+            }
+            reddysim.vcd.parse_vcd(st.vcd_buf, design.top_name.clone())
+        }
+
+        let interactive = !opts.static_wave && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+        if interactive {
+            try {
+                reddysim.wave.run_interactive(mut wave_data, use_color)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    let rendered = reddysim.wave.render_static(wave_data, opts.width, use_color)
+                    try { std.sys.Stdio.write_out(rendered)? } catch { std.sys.IoError { .. } => { return 1 } }
+                },
+            }
+        } else {
+            let rendered = reddysim.wave.render_static(wave_data, opts.width, use_color)
+            try { std.sys.Stdio.write_out(rendered)? } catch { std.sys.IoError { .. } => { return 1 } }
+        }
+        return 0
+    }
+
+    let design = try {
+        load_design(opts)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("reddysim: cannot read $path")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("reddysim: input file is not valid UTF-8")
+            return 1
+        },
+    }
+
+    print_diags(design)
+    if design.has_errors() {
+        return 1
+    }
+
+    if opts.cmd == "lint" {
+        try { std.sys.Stdio.write_out("ok: ${design.top_name} (${design.signals.len()} signals, ${design.comb_order.len()} comb, ${design.seq_blocks.len()} seq, ${design.diags.len()} warnings)\n")? }
+        catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
+    }
+
+    if opts.cmd == "info" {
+        try { std.sys.Stdio.write_out(format_info(design))? }
+        catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
+    }
+
+    if opts.cmd == "emit-c" {
+        let out_dir = if opts.out != "" { opts.out.clone() } else { "obj_bvl" }
+        let clk = if opts.clk != "" { opts.clk.clone() } else if design.clocks.len() > 0 { design.clocks[0].clone() } else { "" }
+        let rst = if opts.rst != "" { opts.rst.clone() } else if design.sig_id("rst_n") is .Some(_) { "rst_n" } else { "" }
+        let (hdr, src, main_c) = reddysim.codegen.emit_c(design, opts.cycles, clk, rst)
+        let cls = "V${design.top_name}"
+        try {
+            std.sys.Fs.make_dir_all(out_dir)?
+            std.sys.write_text(std.path.join(out_dir, "$cls.h"), hdr)?
+            std.sys.write_text(std.path.join(out_dir, "$cls.c"), src)?
+            std.sys.write_text(std.path.join(out_dir, "${cls}_main.c"), main_c)?
+            std.sys.Stdio.write_out("emitted $out_dir/$cls.h, $out_dir/$cls.c, $out_dir/${cls}_main.c\n")?
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: write failed: $path"); return 1 },
+        }
+        return 0
+    }
+
+    if opts.cmd == "emit-blood" {
+        let out_path = if opts.out != "" { opts.out.clone() } else { "V${design.top_name}.blood" }
+        let code = reddysim.codegen.emit_blood(design)
+        try {
+            std.sys.write_text(out_path, code)?
+            std.sys.Stdio.write_out("emitted $out_path\n")?
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: write failed: $path"); return 1 },
+        }
+        return 0
+    }
+
+    if opts.cmd == "compile" {
+        let out_bin = if opts.out != "" { opts.out.clone() } else { "./V${design.top_name}" }
+        let tmp_dir = "${out_bin}_bvl_obj"
+        let clk = if opts.clk != "" { opts.clk.clone() } else if design.clocks.len() > 0 { design.clocks[0].clone() } else { "" }
+        let rst = if opts.rst != "" { opts.rst.clone() } else if design.sig_id("rst_n") is .Some(_) { "rst_n" } else { "" }
+        let (hdr, src, main_c) = reddysim.codegen.emit_c(design, opts.cycles, clk, rst)
+        let cls = "V${design.top_name}"
+        try {
+            std.sys.Fs.make_dir_all(tmp_dir)?
+            std.sys.write_text(std.path.join(tmp_dir, "$cls.h"), hdr)?
+            let src_p = std.path.join(tmp_dir, "$cls.c")
+            let main_p = std.path.join(tmp_dir, "${cls}_main.c")
+            std.sys.write_text(src_p, src)?
+            std.sys.write_text(main_p, main_c)?
+            let cc = std.sys.command("clang")
+            cc.args.push("-O2")
+            cc.args.push("-I$tmp_dir")
+            cc.args.push(src_p)
+            cc.args.push(main_p)
+            cc.args.push("-o")
+            cc.args.push(out_bin.clone())
+            let _ = std.sys.Process.run(cc)?
+            std.sys.Stdio.write_out("compiled native model: $out_bin\n")?
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: I/O error: $path"); return 1 },
+            std.sys.Nonzero { output } => { std.sys.Stdio.eprintln("reddysim: clang failed:\n${output.stderr}"); return 1 },
+        }
+        return 0
+    }
+
+    if opts.cmd == "sim" {
+        let clk = if opts.clk != "" { opts.clk.clone() } else if design.clocks.len() > 0 { design.clocks[0].clone() } else { "" }
+        let rst = if opts.rst != "" { opts.rst.clone() } else if design.sig_id("rst_n") is .Some(_) { "rst_n" } else { "" }
+        let st = reddysim.sim.SimState.new(design, opts.vcd != "" || opts.show_wave)
+        let out_text = ""
+
+        if opts.stim != "" {
+            let script = try { std.sys.Fs.read_text(opts.stim)? } catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: cannot read stimulus $path"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("reddysim: invalid UTF-8 in stimulus"); return 1 },
+            }
+            let (pass, fail_c, log) = reddysim.sim.run_stimulus(mut st, design, script, clk)
+            out_text.push(log)
+            out_text.push("stimulus summary: $pass passed, $fail_c failed\n")
+            if opts.vcd != "" {
+                try { std.sys.write_text(opts.vcd, st.vcd_buf)? }
+                catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: VCD write failed: $path"); return 1 } }
+                out_text.push("VCD written: ${opts.vcd}\n")
+            }
+            if opts.show_wave {
+                let wdata = reddysim.vcd.parse_vcd(st.vcd_buf, design.top_name.clone())
+                if !opts.static_wave && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+                    try { std.sys.Stdio.write_out(out_text)? } catch { std.sys.IoError { .. } => { return 1 } }
+                    try { reddysim.wave.run_interactive(mut wdata, !opts.no_color)? } catch { std.sys.IoError { .. } => { return 1 } }
+                    return if fail_c == 0 { 0 } else { 1 }
+                }
+                out_text.push(reddysim.wave.render_static(wdata, opts.width, !opts.no_color))
+            }
+            try { std.sys.Stdio.write_out(out_text)? } catch { std.sys.IoError { .. } => { return 1 } }
+            return if fail_c == 0 { 0 } else { 1 }
+        }
+
+        if rst != "" { st.set(design, rst, 0) }
+        if clk != "" {
+            for cyc in 0..opts.cycles {
+                if rst != "" && cyc == 2 { st.set(design, rst, 1) }
+                st.tick(design, clk)
+                out_text.push("cyc=$cyc")
+                for sig in design.signals {
+                    if !(sig.dir is .Internal) {
+                        out_text.push(" ${sig.name}=${st.vals[sig.id]}")
+                    }
+                }
+                out_text.push("\n")
+            }
+        } else {
+            st.eval(design)
+            st.dump_vcd(design)
+            out_text.push("combinational eval:")
+            for sig in design.signals {
+                if !(sig.dir is .Internal) {
+                    out_text.push(" ${sig.name}=${st.vals[sig.id]}")
+                }
+            }
+            out_text.push("\n")
+        }
+        if opts.vcd != "" {
+            try { std.sys.write_text(opts.vcd, st.vcd_buf)? }
+            catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: VCD write failed: $path"); return 1 } }
+            out_text.push("VCD written: ${opts.vcd}\n")
+        }
+        if opts.show_wave {
+            let wdata = reddysim.vcd.parse_vcd(st.vcd_buf, design.top_name.clone())
+            if !opts.static_wave && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+                try { std.sys.Stdio.write_out(out_text)? } catch { std.sys.IoError { .. } => { return 1 } }
+                try { reddysim.wave.run_interactive(mut wdata, !opts.no_color)? } catch { std.sys.IoError { .. } => { return 1 } }
+                return 0
+            }
+            out_text.push(reddysim.wave.render_static(wdata, opts.width, !opts.no_color))
+        }
+        try { std.sys.Stdio.write_out(out_text)? } catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("reddysim: unknown command '${opts.cmd}'")
+    2
+}

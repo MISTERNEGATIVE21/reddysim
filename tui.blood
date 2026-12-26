@@ -1,0 +1,539 @@
+namespace reddysim.tui
+
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    Verilog,
+    Vcd,
+    Stim,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterMode {
+    All,
+    Verilog,
+    Vcd,
+    Stim,
+}
+
+pub fn FilterMode.next(f: FilterMode) -> FilterMode {
+    match f {
+        .All => .Verilog,
+        .Verilog => .Vcd,
+        .Vcd => .Stim,
+        .Stim => .All,
+    }
+}
+
+pub fn FilterMode.label(f: FilterMode) -> str {
+    match f {
+        .All => "ALL",
+        .Verilog => "RTL",
+        .Vcd => "VCD",
+        .Stim => "STIM",
+    }
+}
+
+@derive(Eq, Show)
+pub struct FileEntry {
+    path: str,
+    label: str,
+    kind: FileKind,
+}
+
+pub struct LauncherState {
+    all_files: Vec<FileEntry>,
+    visible: Vec<u64>,
+    filter: FilterMode,
+    selected: u64,
+    scroll_y: u64,
+    panel_title: str,
+    panel_lines: Vec<str>,
+    panel_scroll: u64,
+    status_msg: str,
+    cols: u64,
+    rows: u64,
+    use_color: bool,
+    open_wave_path: str,
+    quit: bool,
+}
+
+pub fn LauncherState.new(move files: Vec<FileEntry>, cols: u64, rows: u64, use_color: bool) -> LauncherState {
+    let st = LauncherState {
+        all_files: files,
+        visible: [],
+        filter: .All,
+        selected: 0,
+        scroll_y: 0,
+        panel_title: "REDDY SIM",
+        panel_lines: [
+            "Welcome to REDDY SIM (Blood-red + Eddy current)",
+            "",
+            "Select a Verilog (.v/.sv) or waveform (.vcd) file on the left:",
+            "  [Enter / w]  Open Surfer-style Waveform Viewer",
+            "  [l]          Lint & check combinational loops",
+            "  [i]          Inspect flattened hierarchy & schedule",
+            "  [s]          Run built-in cycle-accurate simulation",
+            "  [c]          Emit Verilator-style C model (obj_reddysim/)",
+            "  [b]          Emit pure Blood model (V<top>.blood)",
+            "  [Tab]        Filter files (ALL / RTL / VCD / STIM)",
+            "  [r]          Rescan directories",
+            "  [q]          Quit",
+        ],
+        panel_scroll: 0,
+        status_msg: "Ready",
+        cols: if cols < 60 { 60 } else { cols },
+        rows: if rows < 16 { 16 } else { rows },
+        use_color,
+        open_wave_path: "",
+        quit: false,
+    }
+    st.rebuild_visible()
+    move st
+}
+
+pub fn LauncherState.rebuild_visible(mut st: LauncherState) {
+    let v: Vec<u64> = []
+    for i in 0..st.all_files.len() {
+        let k = st.all_files[i].kind
+        let keep = match st.filter {
+            .All => true,
+            .Verilog => k is .Verilog,
+            .Vcd => k is .Vcd,
+            .Stim => k is .Stim,
+        }
+        if keep { v.push(i) }
+    }
+    st.visible = move v
+    if st.selected >= st.visible.len() {
+        st.selected = if st.visible.len() > 0 { st.visible.len() - 1 } else { 0 }
+    }
+    st.scroll_y = 0
+}
+
+pub fn LauncherState.selected_entry(st: LauncherState) -> Option<FileEntry> {
+    if st.visible.len() == 0 || st.selected >= st.visible.len() {
+        return .None
+    }
+    let idx = st.visible[st.selected]
+    .Some(st.all_files[idx].clone())
+}
+
+priv fn c_code(use_color: bool, code: str) -> str {
+    if use_color { code.clone() } else { "" }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        let cut = s.floor_char_boundary(width)
+        return s[0..cut].clone()
+    }
+    let out = s.clone()
+    for _ in s.len()..width { out.push(" ") }
+    move out
+}
+
+priv fn scan_dir_into(dir: str, display_prefix: str, mut out: Vec<FileEntry>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        let name = e.name
+        let kind_opt: Option<FileKind> = if name.ends_with(".v") || name.ends_with(".sv") {
+            .Some(.Verilog)
+        } else if name.ends_with(".vcd") {
+            .Some(.Vcd)
+        } else if name.ends_with(".stim") {
+            .Some(.Stim)
+        } else {
+            .None
+        }
+        if kind_opt is .Some(kind) {
+            let full = if dir == "." { name.clone() } else { std.path.join(dir, name) }
+            let lbl = if display_prefix == "" { name.clone() } else { "$display_prefix/$name" }
+            out.push(FileEntry { path: full, label: lbl, kind })
+        }
+    }
+}
+
+pub fn scan_files() -> Vec<FileEntry> needs { std.sys.Fs } {
+    let out: Vec<FileEntry> = []
+    scan_dir_into(".", "", mut out)
+    scan_dir_into("examples", "examples", mut out)
+    out.sort_by { a, b =>
+        let ka = match a.kind { .Verilog => 0u64, .Vcd => 1u64, .Stim => 2u64 }
+        let kb = match b.kind { .Verilog => 0u64, .Vcd => 1u64, .Stim => 2u64 }
+        if ka < kb { .Less }
+        else if ka > kb { .Greater }
+        else { a.label.cmp(b.label) }
+    }
+    move out
+}
+
+pub fn render(st: LauncherState) -> str {
+    let rst = c_code(st.use_color, "\x1b[0m")
+    let c_hdr = c_code(st.use_color, "\x1b[1;48;5;124m\x1b[38;5;231m")
+    let c_dim = c_code(st.use_color, "\x1b[38;5;245m")
+    let c_sel = c_code(st.use_color, "\x1b[1;48;5;52m\x1b[38;5;231m")
+    let c_rtl = c_code(st.use_color, "\x1b[38;5;78m")
+    let c_vcd = c_code(st.use_color, "\x1b[38;5;111m")
+    let c_stm = c_code(st.use_color, "\x1b[38;5;221m")
+    let c_bar = c_code(st.use_color, "\x1b[48;5;235m\x1b[38;5;250m")
+    let c_title = c_code(st.use_color, "\x1b[1;38;5;203m")
+
+    let left_w: u64 = if st.cols >= 96 { 34 } else { st.cols / 3 }
+    if left_w < 24 { left_w = 24 }
+    let right_w = if st.cols > (left_w + 3) { st.cols - (left_w + 3) } else { 30 }
+    let body_h = if st.rows > 5 { st.rows - 5 } else { 10 }
+
+    let out = ""
+    let hdr = " ⚡ REDDY SIM  │  Blood-red + Eddy current  │  Verilog Engine & Wave Viewer  │  Filter: ${st.filter.label()} (${st.visible.len()})"
+    out.push("$c_hdr${pad_right(hdr, st.cols)}$rst\n")
+
+    // Column titles
+    let left_hdr = pad_right(" Files", left_w)
+    let right_hdr = pad_right(" ${st.panel_title}", right_w)
+    out.push("$c_title$left_hdr$rst $c_dim│$rst $c_title$right_hdr$rst\n")
+
+    // Separator
+    let sep_l = ""
+    for _ in 0..left_w { sep_l.push("─") }
+    let sep_r = ""
+    for _ in 0..right_w { sep_r.push("─") }
+    out.push("$c_dim$sep_l─┼─$sep_r$rst\n")
+
+    for row in 0..body_h {
+        // Left file list cell
+        let f_idx = st.scroll_y + row
+        if f_idx < st.visible.len() {
+            let entry = st.all_files[st.visible[f_idx]]
+            let is_sel = f_idx == st.selected
+            let (tag, tcol) = match entry.kind {
+                .Verilog => ("RTL ", c_rtl.clone()),
+                .Vcd => ("VCD ", c_vcd.clone()),
+                .Stim => ("STM ", c_stm.clone()),
+            }
+            let ptr = if is_sel { "▸ " } else { "  " }
+            let plain = "$ptr$tag${entry.label}"
+            let cell = pad_right(plain, left_w)
+            if is_sel {
+                out.push("$c_sel$cell$rst")
+            } else {
+                let lbl_w = if left_w > 6 { left_w - 6 } else { 10 }
+                out.push("$ptr$tcol$tag$rst${pad_right(entry.label, lbl_w)}")
+            }
+        } else if row == 0 && st.visible.len() == 0 {
+            out.push("$c_dim${pad_right("  (no matching files)", left_w)}$rst")
+        } else {
+            out.push(pad_right("", left_w))
+        }
+
+        out.push(" $c_dim│$rst ")
+
+        // Right panel cell
+        let p_idx = st.panel_scroll + row
+        if p_idx < st.panel_lines.len() {
+            out.push(pad_right(st.panel_lines[p_idx], right_w))
+        } else {
+            out.push(pad_right("", right_w))
+        }
+        out.push("\n")
+    }
+
+    // Status line + keybind footer
+    out.push("$c_dim${pad_right(" ${st.status_msg}", st.cols)}$rst\n")
+    let help = " Enter/w:wave  l:lint  i:info  s:sim  c:emit-c  b:emit-blood  Tab:filter  r:rescan  q:quit"
+    out.push("$c_bar${pad_right(help, st.cols)}$rst\n")
+    move out
+}
+
+priv fn split_lines_owned(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        out.push(line.clone())
+    }
+    move out
+}
+
+priv fn set_panel(mut st: LauncherState, move title: str, text: str, move status: str) {
+    st.panel_title = title
+    st.panel_lines = split_lines_owned(text)
+    st.panel_scroll = 0
+    st.status_msg = status
+}
+
+priv fn find_matching_stim(v_path: str) -> str needs { std.sys.Fs } {
+    if v_path.ends_with(".v") {
+        let stem = v_path[0..(v_path.len() - 2)].clone()
+        let cand = "$stem.stim"
+        if (std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }) {
+            return cand
+        }
+    }
+    if v_path.contains("moore1011") && (std.sys.Fs.exists("examples/fsm.stim") catch { std.sys.IoError { .. } => false }) {
+        return "examples/fsm.stim"
+    }
+    ""
+}
+
+priv fn load_v_file(path: str) -> Option<reddysim.elab.FlatDesign> needs { std.sys.Fs } {
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => { return .None },
+    }
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    .Some(reddysim.elab.elaborate(move ast, "", move pdiags))
+}
+
+priv fn run_action_on_selected(mut st: LauncherState, key: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } {
+    let Some(entry) = st.selected_entry() else {
+        st.status_msg = "No file selected"
+        return
+    }
+
+    if key == "\n" || key == "\r" || key == "w" || key == "W" {
+        if entry.kind is .Vcd {
+            let text = std.sys.Fs.read_text(entry.path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    set_panel(mut st, "ERROR", "Cannot read VCD file: ${entry.path}", "Read failed")
+                    return
+                },
+            }
+            let wdata = reddysim.vcd.parse_vcd(text, entry.label.clone())
+            reddysim.wave.run_interactive(mut wdata, st.use_color) catch {
+                std.sys.IoError { .. } => {
+                    set_panel(mut st, "WAVE ERROR", "Failed opening interactive viewer.", "Viewer error")
+                },
+            }
+            st.status_msg = "Closed waveform: ${entry.label}"
+            return
+        }
+        if entry.kind is .Verilog {
+            let Some(d) = load_v_file(entry.path) else {
+                set_panel(mut st, "ERROR", "Cannot read ${entry.path}", "Read failed")
+                return
+            }
+            if d.has_errors() {
+                let msg = ""
+                for dg in d.diags {
+                    msg.push(reddysim.ast.format_diag(dg))
+                    msg.push("\n")
+                }
+                set_panel(mut st, "LINT ERRORS — ${entry.label}", msg, "Fix errors before viewing wave")
+                return
+            }
+            let clk = if d.clocks.len() > 0 { d.clocks[0].clone() } else { "" }
+            let rst = if d.sig_id("rst_n") is .Some(_) { "rst_n" } else { "" }
+            let sim = reddysim.sim.SimState.new(d, true)
+            let stim_path = find_matching_stim(entry.path)
+            if stim_path != "" {
+                let script = std.sys.Fs.read_text(stim_path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    set_panel(mut st, "STIM ERROR", "Cannot read stimulus: $stim_path", "Stimulus read failed")
+                    return
+                },
+            }
+                let _ = reddysim.sim.run_stimulus(mut sim, d, script, clk)
+            } else {
+                if rst != "" { sim.set(d, rst, 0) }
+                if clk != "" {
+                    for cyc in 0..16 {
+                        if rst != "" && cyc == 2 { sim.set(d, rst, 1) }
+                        sim.tick(d, clk)
+                    }
+                } else {
+                    sim.eval(d)
+                    sim.dump_vcd(d)
+                }
+            }
+            let wdata = reddysim.vcd.parse_vcd(sim.vcd_buf, d.top_name.clone())
+            reddysim.wave.run_interactive(mut wdata, st.use_color) catch {
+                std.sys.IoError { .. } => {
+                    set_panel(mut st, "WAVE ERROR", "Failed opening interactive viewer.", "Viewer error")
+                },
+            }
+            st.status_msg = "Closed waveform: ${d.top_name}"
+            return
+        }
+        st.status_msg = "Select a .v/.sv or .vcd file to view waveforms"
+        return
+    }
+
+    if !(entry.kind is .Verilog) {
+        st.status_msg = "Action requires a Verilog (.v/.sv) file"
+        return
+    }
+    let Some(d) = load_v_file(entry.path) else {
+        set_panel(mut st, "ERROR", "Cannot read ${entry.path}", "Read failed")
+        return
+    }
+
+    if key == "l" || key == "L" {
+        let out = ""
+        for dg in d.diags {
+            out.push(reddysim.ast.format_diag(dg))
+            out.push("\n")
+        }
+        if !d.has_errors() {
+            out.push("ok: ${d.top_name} (${d.signals.len()} signals, ${d.comb_order.len()} comb, ${d.seq_blocks.len()} seq, ${d.diags.len()} warnings)\n")
+        }
+        set_panel(mut st, "LINT — ${entry.label}", out, if d.has_errors() { "Lint FAILED" } else { "Lint OK" })
+    } else if key == "i" || key == "I" {
+        let out = "Top module: ${d.top_name}\nSignals (${d.signals.len()}):\n"
+        for s in d.signals {
+            let dir = match s.dir { .Input => "input ", .Output => "output", .Inout => "inout ", .Internal => "local " }
+            let kind = match s.kind { .Wire => "wire ", .Reg => "reg  ", .Logic => "logic" }
+            out.push("  $dir $kind [${s.msb}:${s.lsb}] ${s.name} (${s.width}b)\n")
+        }
+        out.push("Clocks: ${d.clocks.len()}\n")
+        for c in d.clocks { out.push("  posedge $c\n") }
+        out.push("Comb nodes: ${d.comb_order.len()}\nSeq blocks: ${d.seq_blocks.len()}\n")
+        set_panel(mut st, "INFO — ${entry.label}", out, "Inspected ${d.top_name}")
+    } else if key == "s" || key == "S" {
+        if d.has_errors() {
+            set_panel(mut st, "SIM ABORTED", "Fix lint errors first.", "Sim aborted")
+            return
+        }
+        let clk = if d.clocks.len() > 0 { d.clocks[0].clone() } else { "" }
+        let rst = if d.sig_id("rst_n") is .Some(_) { "rst_n" } else { "" }
+        let sim = reddysim.sim.SimState.new(d, false)
+        let stim_path = find_matching_stim(entry.path)
+        let out = ""
+        if stim_path != "" {
+            let script = std.sys.Fs.read_text(stim_path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    set_panel(mut st, "STIM ERROR", "Cannot read stimulus: $stim_path", "Stimulus read failed")
+                    return
+                },
+            }
+            let (pass, fail_c, log) = reddysim.sim.run_stimulus(mut sim, d, script, clk)
+            out.push("Stimulus: $stim_path\n")
+            out.push(log)
+            out.push("Summary: $pass passed, $fail_c failed\n")
+        } else if clk != "" {
+            if rst != "" { sim.set(d, rst, 0) }
+            for cyc in 0..16 {
+                if rst != "" && cyc == 2 { sim.set(d, rst, 1) }
+                sim.tick(d, clk)
+                out.push("cyc=$cyc")
+                for sig in d.signals {
+                    if !(sig.dir is .Internal) {
+                        out.push(" ${sig.name}=${sim.vals[sig.id]}")
+                    }
+                }
+                out.push("\n")
+            }
+        } else {
+            sim.eval(d)
+            out.push("combinational eval:")
+            for sig in d.signals {
+                if !(sig.dir is .Internal) {
+                    out.push(" ${sig.name}=${sim.vals[sig.id]}")
+                }
+            }
+            out.push("\n")
+        }
+        set_panel(mut st, "SIM — ${entry.label}", out, "Simulation complete")
+    } else if key == "c" || key == "C" {
+        let clk = if d.clocks.len() > 0 { d.clocks[0].clone() } else { "" }
+        let rst = if d.sig_id("rst_n") is .Some(_) { "rst_n" } else { "" }
+        let (hdr, src, main_c) = reddysim.codegen.emit_c(d, 16, clk, rst)
+        let cls = "V${d.top_name}"
+        let dir = "obj_reddysim"
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(std.path.join(dir, "$cls.h"), hdr)?
+            std.sys.write_text(std.path.join(dir, "$cls.c"), src)?
+            std.sys.write_text(std.path.join(dir, "${cls}_main.c"), main_c)?
+            set_panel(mut st, "EMIT-C — ${entry.label}", "Generated:\n  $dir/$cls.h\n  $dir/$cls.c\n  $dir/${cls}_main.c\n", "Emitted C model to $dir/")
+        } catch {
+            std.sys.IoError { path, .. } => {
+                set_panel(mut st, "EMIT-C ERROR", "Write failed: $path", "Emit-C failed")
+            },
+        }
+    } else if key == "b" || key == "B" {
+        let code = reddysim.codegen.emit_blood(d)
+        let out_p = "V${d.top_name}.blood"
+        try {
+            std.sys.write_text(out_p, code)?
+            set_panel(mut st, "EMIT-BLOOD — ${entry.label}", "Generated:\n  $out_p\n", "Emitted $out_p")
+        } catch {
+            std.sys.IoError { path, .. } => {
+                set_panel(mut st, "EMIT-BLOOD ERROR", "Write failed: $path", "Emit-Blood failed")
+            },
+        }
+    }
+}
+
+priv fn decode_key(buf: [u8]) -> str {
+    if buf.len() == 0 { return "" }
+    if buf[0] == 27u8 && buf.len() >= 3 && buf[1] == 91u8 {
+        if buf[2] == 65u8 { return "\x1b[A" }
+        if buf[2] == 66u8 { return "\x1b[B" }
+    }
+    if buf[0] == 27u8 { return "\x1b" }
+    std.text.from_utf8_slice(buf[0..1]) catch { std.Malformed { .. } => "?" }
+}
+
+pub fn run_launcher(use_color: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let stdin_fd = std.os.from_raw(0)
+    let saved_mode = try {
+        std.sys.Tty.raw_mode(stdin_fd)?
+    } catch {
+        e => {
+            let _ = std.os.into_raw(move stdin_fd)
+            fail e
+        },
+    }
+    let ws = std.sys.Tty.winsize(stdin_fd) catch {
+        std.sys.IoError { .. } => std.sys.Winsize { rows: 24, cols: 100, x_pixels: 0, y_pixels: 0 },
+    }
+    defer {
+        std.sys.Tty.restore(stdin_fd, saved_mode) catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: restore failed on $path") } }
+        std.sys.Stdio.write_out("\x1b[?25h\x1b[?1049l") catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("reddysim: exit screen failed") } }
+        let _ = std.os.into_raw(move stdin_fd)
+    }
+
+    let st = LauncherState.new(scan_files(), ws.cols.to_u64(), ws.rows.to_u64(), use_color)
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l")?
+
+    let input = std.bytes.Bytes.with_capacity(16)
+    while !st.quit {
+        let frame = "\x1b[H\x1b[2J"
+        frame.push(render(st))
+        std.sys.Stdio.write_out(frame)?
+
+        input.clear()
+        let n = std.sys.Stdio.read_in(mut input)?
+        if n == 0 { break }
+        let key = decode_key(input.view_of())
+        let body_h = if st.rows > 5 { st.rows - 5 } else { 10 }
+        if key == "q" || key == "Q" || key == "\x1b" {
+            st.quit = true
+        } else if key == "j" || key == "\x1b[B" {
+            if st.visible.len() > 0 && st.selected + 1 < st.visible.len() {
+                st.selected += 1
+                if st.selected >= st.scroll_y + body_h {
+                    st.scroll_y = (st.selected + 1) - body_h
+                }
+            }
+        } else if key == "k" || key == "\x1b[A" {
+            if st.selected > 0 {
+                st.selected -= 1
+                if st.selected < st.scroll_y {
+                    st.scroll_y = st.selected
+                }
+            }
+        } else if key == "\t" {
+            st.filter = st.filter.next()
+            st.rebuild_visible()
+            st.status_msg = "Filter: ${st.filter.label()}"
+        } else if key == "r" || key == "R" {
+            st.all_files = scan_files()
+            st.rebuild_visible()
+            st.status_msg = "Rescanned (${st.all_files.len()} files)"
+        } else if key == "J" {
+            if st.panel_scroll + 1 < st.panel_lines.len() { st.panel_scroll += 1 }
+        } else if key == "K" {
+            if st.panel_scroll > 0 { st.panel_scroll -= 1 }
+        } else {
+            run_action_on_selected(mut st, key)
+        }
+    }
+}

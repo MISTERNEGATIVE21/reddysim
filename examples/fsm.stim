@@ -1,0 +1,30 @@
+// Stimulus for Moore 1011 sequence detector: feeds 1 0 1 1 0 1 1
+set rst_n = 0
+set din = 0
+tick 2
+check det == 0
+
+set rst_n = 1
+set din = 1
+tick 1
+check det == 0
+set din = 0
+tick 1
+check det == 0
+set din = 1
+tick 1
+check det == 0
+set din = 1
+tick 1
+check det == 1
+
+// Overlapping 1011: 0 1 1
+set din = 0
+tick 1
+check det == 0
+set din = 1
+tick 1
+check det == 0
+set din = 1
+tick 1
+check det == 1

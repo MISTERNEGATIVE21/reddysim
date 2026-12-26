@@ -1,0 +1,398 @@
+namespace reddysim.ast
+
+@derive(Copy, Eq, Show)
+pub enum DiagKind {
+    Error,
+    Warning,
+}
+
+@derive(Eq, Show)
+pub struct Diag {
+    kind: DiagKind,
+    line: u64,
+    col: u64,
+    msg: str,
+}
+
+pub fn diag_err(line: u64, col: u64, move msg: str) -> Diag {
+    Diag { kind: .Error, line, col, msg }
+}
+
+pub fn diag_warn(line: u64, col: u64, move msg: str) -> Diag {
+    Diag { kind: .Warning, line, col, msg }
+}
+
+pub fn format_diag(d: Diag) -> str {
+    let tag = match d.kind { .Error => "ERROR", .Warning => "WARNING" }
+    "[$tag] line ${d.line}:${d.col}: ${d.msg}"
+}
+
+@derive(Copy, Eq, Show)
+pub enum TokKind {
+    // Literals & identifiers
+    Ident,
+    Number,
+    StringLit,
+    // Keywords
+    KwModule,
+    KwEndmodule,
+    KwInput,
+    KwOutput,
+    KwInout,
+    KwWire,
+    KwReg,
+    KwLogic,
+    KwSigned,
+    KwParameter,
+    KwLocalparam,
+    KwAssign,
+    KwAlways,
+    KwAlwaysFf,
+    KwAlwaysComb,
+    KwPosedge,
+    KwNegedge,
+    KwOr,
+    KwBegin,
+    KwEnd,
+    KwIf,
+    KwElse,
+    KwCase,
+    KwDefault,
+    KwEndcase,
+    KwInteger,
+    // Punctuation
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Colon,
+    Dot,
+    At,
+    Hash,
+    Question,
+    Dollar,
+    // Operators
+    Eq,       // =
+    EqEq,     // ==
+    EqEqEq,   // ===
+    Bang,     // !
+    BangEq,   // !=
+    BangEqEq, // !==
+    Lt,       // <
+    LtEq,     // <=
+    LtLt,     // <<
+    LtLtLt,   // <<<
+    Gt,       // >
+    GtEq,     // >=
+    GtGt,     // >>
+    GtGtGt,   // >>>
+    Plus,     // +
+    Minus,    // -
+    Star,     // *
+    Slash,    // /
+    Percent,  // %
+    Amp,      // &
+    AmpAmp,   // &&
+    Pipe,     // |
+    PipePipe, // ||
+    Caret,    // ^
+    Tilde,    // ~
+    Eof,
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    kind: TokKind,
+    text: str,
+    line: u64,
+    col: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct NumLit {
+    value: u64,
+    width: u64,
+    sized: bool,
+    has_xz: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PortDir {
+    Input,
+    Output,
+    Inout,
+    Internal,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NetKind {
+    Wire,
+    Reg,
+    Logic,
+}
+
+@derive(Eq, Show)
+pub struct NetDecl {
+    name: str,
+    dir: PortDir,
+    kind: NetKind,
+    is_signed: bool,
+    msb: u64,
+    lsb: u64,
+    line: u64,
+}
+
+pub fn NetDecl.width(n: NetDecl) -> u64 {
+    if n.msb >= n.lsb { (n.msb - n.lsb) + 1 } else { (n.lsb - n.msb) + 1 }
+}
+
+@derive(Eq, Show)
+pub struct ParamDecl {
+    name: str,
+    value_expr: u64,
+    line: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Pos,
+    Neg,
+    BitNot,
+    LogNot,
+    RedAnd,
+    RedOr,
+    RedXor,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    LogAnd,
+    LogOr,
+    Shl,
+    Shr,
+    Ashl,
+    Ashr,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+@derive(Eq, Show)
+pub enum Expr {
+    Num(NumLit),
+    Ident(str),
+    BitSelect { name: str, idx: u64 },
+    PartSelect { name: str, hi: u64, lo: u64 },
+    Unary { op: UnaryOp, rhs: u64 },
+    Binary { op: BinOp, lhs: u64, rhs: u64 },
+    Ternary { cond: u64, then_e: u64, else_e: u64 },
+    Concat(Vec<u64>),
+    Repeat { count: u64, elem: u64 },
+}
+
+@derive(Eq, Show)
+pub struct LValue {
+    name: str,
+    has_range: bool,
+    hi: u64,
+    lo: u64,
+    is_bit: bool,
+    bit_idx: u64,
+    has_bit_expr: bool,
+}
+
+pub fn simple_lvalue(move name: str) -> LValue {
+    LValue { name, has_range: false, hi: 0, lo: 0, is_bit: false, bit_idx: 0, has_bit_expr: false }
+}
+
+@derive(Eq, Show)
+pub struct CaseArm {
+    matches: Vec<u64>,
+    is_default: bool,
+    body: u64,
+}
+
+@derive(Eq, Show)
+pub enum Stmt {
+    Empty,
+    Block(Vec<u64>),
+    Assign { lhs: LValue, rhs: u64, nonblocking: bool, line: u64 },
+    If { cond: u64, then_s: u64, else_s: u64, has_else: bool, line: u64 },
+    Case { expr: u64, arms: Vec<CaseArm>, line: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum EdgeKind {
+    Posedge,
+    Negedge,
+    Any,
+}
+
+@derive(Eq, Show)
+pub struct SensItem {
+    edge: EdgeKind,
+    signal: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlwaysKind {
+    Comb,
+    Seq,
+}
+
+@derive(Eq, Show)
+pub struct AlwaysBlock {
+    kind: AlwaysKind,
+    sens: Vec<SensItem>,
+    body: u64,
+    line: u64,
+}
+
+@derive(Eq, Show)
+pub struct ContAssign {
+    lhs: LValue,
+    rhs: u64,
+    line: u64,
+}
+
+@derive(Eq, Show)
+pub struct PortConn {
+    port_name: str,
+    expr: u64,
+    line: u64,
+}
+
+@derive(Eq, Show)
+pub struct ParamOverride {
+    name: str,
+    expr: u64,
+}
+
+@derive(Eq, Show)
+pub struct ModuleInst {
+    mod_name: str,
+    inst_name: str,
+    param_overrides: Vec<ParamOverride>,
+    conns: Vec<PortConn>,
+    line: u64,
+}
+
+@derive(Eq, Show)
+pub struct Module {
+    name: str,
+    params: Vec<ParamDecl>,
+    nets: Vec<NetDecl>,
+    assigns: Vec<ContAssign>,
+    always_blocks: Vec<AlwaysBlock>,
+    insts: Vec<ModuleInst>,
+    line: u64,
+}
+
+@derive(Eq, Show)
+pub struct DesignAst {
+    modules: Vec<Module>,
+    exprs: Vec<Expr>,
+    stmts: Vec<Stmt>,
+}
+
+pub fn DesignAst.new() -> DesignAst {
+    DesignAst { modules: [], exprs: [], stmts: [] }
+}
+
+pub fn DesignAst.add_expr(mut d: DesignAst, move e: Expr) -> u64 {
+    let id = d.exprs.len()
+    d.exprs.push(move e)
+    id
+}
+
+pub fn DesignAst.add_stmt(mut d: DesignAst, move s: Stmt) -> u64 {
+    let id = d.stmts.len()
+    d.stmts.push(move s)
+    id
+}
+
+pub fn parse_verilog_num(raw: str) -> NumLit {
+    let clean = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != 95u8 { // '_'
+            clean.push(raw[i..(i + 1)])
+        }
+    }
+    if clean == "'0" {
+        return NumLit { value: 0, width: 1, sized: false, has_xz: false }
+    }
+    if clean == "'1" {
+        return NumLit { value: 1, width: 1, sized: false, has_xz: false }
+    }
+    let quote_pos: Option<u64> = try {
+        .Some(clean.find("'")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if quote_pos is .Some(q) {
+        let w_part = clean[0..q].clone()
+        let rest = clean[(q + 1)..clean.len()].clone()
+        let sized = w_part.len() > 0
+        let width: u64 = if sized {
+            std.num.parse_u64(w_part) catch { std.Malformed { .. } | std.Overflow { .. } => 32 }
+        } else {
+            32
+        }
+        if rest.len() == 0 {
+            return NumLit { value: 0, width, sized, has_xz: false }
+        }
+        let idx: u64 = 0
+        if rest.byte(0) == 115u8 || rest.byte(0) == 83u8 { // 's' / 'S'
+            idx = 1
+        }
+        if idx >= rest.len() {
+            return NumLit { value: 0, width, sized, has_xz: false }
+        }
+        let base_ch = rest.byte(idx)
+        let digits = rest[(idx + 1)..rest.len()].clone()
+        let radix: u64 = if base_ch == 104u8 || base_ch == 72u8 { 16 } // h/H
+            else if base_ch == 98u8 || base_ch == 66u8 { 2 }          // b/B
+            else if base_ch == 111u8 || base_ch == 79u8 { 8 }         // o/O
+            else { 10 }                                               // d/D
+        let val: u64 = 0
+        let has_xz = false
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+                else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+                else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+                else if b == 120u8 || b == 88u8 || b == 122u8 || b == 90u8 || b == 63u8 {
+                    has_xz = true
+                    0
+                } else { 0 }
+            val = (val * radix) + d
+        }
+        let masked = mask_bits(val, width)
+        NumLit { value: masked, width, sized, has_xz }
+    } else {
+        let val = std.num.parse_u64(clean) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+        NumLit { value: val, width: 32, sized: false, has_xz: false }
+    }
+}
+
+pub fn mask_bits(val: u64, width: u64) -> u64 {
+    if width == 0 { 0 }
+    else if width >= 64 { val }
+    else { val & ((1u64 << width) - 1u64) }
+}

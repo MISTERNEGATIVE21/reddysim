@@ -1,0 +1,674 @@
+namespace reddysim.elab
+
+@derive(Eq, Show)
+pub struct FlatSignal {
+    id: u64,
+    name: str,
+    width: u64,
+    dir: reddysim.ast.PortDir,
+    kind: reddysim.ast.NetKind,
+    is_signed: bool,
+    msb: u64,
+    lsb: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogicKind {
+    ContAssign,
+    AlwaysComb,
+    AlwaysSeq,
+}
+
+@derive(Eq, Show)
+pub struct FlatAssign {
+    lhs: reddysim.ast.LValue,
+    rhs: u64,
+    line: u64,
+}
+
+@derive(Eq, Show)
+pub struct FlatAlways {
+    kind: reddysim.ast.AlwaysKind,
+    sens: Vec<reddysim.ast.SensItem>,
+    body: u64,
+    line: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CombItemRef {
+    Assign(u64),
+    CombBlock(u64),
+}
+
+@derive(Eq, Show)
+pub struct FlatDesign {
+    top_name: str,
+    signals: Vec<FlatSignal>,
+    sig_map: Map<str, u64>,
+    exprs: Vec<reddysim.ast.Expr>,
+    stmts: Vec<reddysim.ast.Stmt>,
+    assigns: Vec<FlatAssign>,
+    comb_blocks: Vec<FlatAlways>,
+    seq_blocks: Vec<FlatAlways>,
+    comb_order: Vec<CombItemRef>,
+    clocks: Vec<str>,
+    diags: Vec<reddysim.ast.Diag>,
+}
+
+pub fn FlatDesign.sig_id(d: FlatDesign, name: str) -> Option<u64> {
+    d.sig_map.lookup(name)
+}
+
+pub fn FlatDesign.has_errors(d: FlatDesign) -> bool {
+    for diag in d.diags {
+        if diag.kind is .Error { return true }
+    }
+    false
+}
+
+pub fn elaborate(move ast: reddysim.ast.DesignAst, explicit_top: str, move initial_diags: Vec<reddysim.ast.Diag>) -> FlatDesign {
+    let diags = move initial_diags
+    if ast.modules.len() == 0 {
+        diags.push(reddysim.ast.diag_err(0, 0, "no Verilog modules found"))
+        return FlatDesign {
+            top_name: "",
+            signals: [],
+            sig_map: Map.new(),
+            exprs: move ast.exprs,
+            stmts: move ast.stmts,
+            assigns: [],
+            comb_blocks: [],
+            seq_blocks: [],
+            comb_order: [],
+            clocks: [],
+            diags,
+        }
+    }
+
+    let mod_map: Map<str, u64> = Map.new()
+    let inst_targets: Set<str> = Set.new()
+    for i in 0..ast.modules.len() {
+        let m = ast.modules[i]
+        mod_map.insert(m.name.clone(), i)
+        for inst in m.insts {
+            inst_targets.insert(inst.mod_name.clone())
+        }
+    }
+
+    let top_idx: u64 = 0
+    if explicit_top != "" {
+        if mod_map.lookup(explicit_top) is .Some(idx) {
+            top_idx = idx
+        } else {
+            diags.push(reddysim.ast.diag_err(0, 0, "top module '$explicit_top' not found"))
+        }
+    } else {
+        for i in 0..ast.modules.len() {
+            if !inst_targets.contains(ast.modules[i].name) {
+                top_idx = i
+                break
+            }
+        }
+    }
+
+    let top_name = ast.modules[top_idx].name.clone()
+    let d = FlatDesign {
+        top_name,
+        signals: [],
+        sig_map: Map.new(),
+        exprs: move ast.exprs,
+        stmts: move ast.stmts,
+        assigns: [],
+        comb_blocks: [],
+        seq_blocks: [],
+        comb_order: [],
+        clocks: [],
+        diags,
+    }
+
+    // Flatten hierarchy starting at top module
+    let mods = move ast.modules
+    flatten_module(mut d, mods, mod_map, top_idx, "", Map.new(), 0)
+
+    // Build static checks + topological schedule
+    check_and_schedule(mut d)
+    move d
+}
+
+priv fn qualify(prefix: str, name: str) -> str {
+    if prefix == "" { name.clone() } else { "${prefix}__${name}" }
+}
+
+priv fn rewrite_expr(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u64>) -> u64 {
+    let e = d.exprs[id].clone()
+    match e {
+        .Num(lit) => {
+            let nid = d.exprs.len()
+            d.exprs.push(.Num(lit))
+            nid
+        },
+        .Ident(name) => {
+            if params.lookup(name) is .Some(pv) {
+                let nid = d.exprs.len()
+                d.exprs.push(.Num(reddysim.ast.NumLit { value: pv, width: 32, sized: false, has_xz: false }))
+                nid
+            } else {
+                let nid = d.exprs.len()
+                d.exprs.push(.Ident(qualify(prefix, name)))
+                nid
+            }
+        },
+        .BitSelect { name, idx } => {
+            let ni = rewrite_expr(mut d, idx, prefix, params)
+            let nid = d.exprs.len()
+            d.exprs.push(.BitSelect { name: qualify(prefix, name), idx: ni })
+            nid
+        },
+        .PartSelect { name, hi, lo } => {
+            let nid = d.exprs.len()
+            d.exprs.push(.PartSelect { name: qualify(prefix, name), hi, lo })
+            nid
+        },
+        .Unary { op, rhs } => {
+            let nr = rewrite_expr(mut d, rhs, prefix, params)
+            let nid = d.exprs.len()
+            d.exprs.push(.Unary { op, rhs: nr })
+            nid
+        },
+        .Binary { op, lhs, rhs } => {
+            let nl = rewrite_expr(mut d, lhs, prefix, params)
+            let nr = rewrite_expr(mut d, rhs, prefix, params)
+            let nid = d.exprs.len()
+            d.exprs.push(.Binary { op, lhs: nl, rhs: nr })
+            nid
+        },
+        .Ternary { cond, then_e, else_e } => {
+            let nc = rewrite_expr(mut d, cond, prefix, params)
+            let nt = rewrite_expr(mut d, then_e, prefix, params)
+            let ne = rewrite_expr(mut d, else_e, prefix, params)
+            let nid = d.exprs.len()
+            d.exprs.push(.Ternary { cond: nc, then_e: nt, else_e: ne })
+            nid
+        },
+        .Concat(items) => {
+            let nitems: Vec<u64> = []
+            for it in items {
+                nitems.push(rewrite_expr(mut d, it, prefix, params))
+            }
+            let nid = d.exprs.len()
+            d.exprs.push(.Concat(move nitems))
+            nid
+        },
+        .Repeat { count, elem } => {
+            let ne = rewrite_expr(mut d, elem, prefix, params)
+            let nid = d.exprs.len()
+            d.exprs.push(.Repeat { count, elem: ne })
+            nid
+        },
+    }
+}
+
+priv fn rewrite_stmt(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u64>) -> u64 {
+    let s = d.stmts[id].clone()
+    match s {
+        .Empty => {
+            let nid = d.stmts.len()
+            d.stmts.push(.Empty)
+            nid
+        },
+        .Block(items) => {
+            let nitems: Vec<u64> = []
+            for it in items {
+                nitems.push(rewrite_stmt(mut d, it, prefix, params))
+            }
+            let nid = d.stmts.len()
+            d.stmts.push(.Block(move nitems))
+            nid
+        },
+        .Assign { lhs, rhs, nonblocking, line } => {
+            let nlhs = reddysim.ast.LValue {
+                name: qualify(prefix, lhs.name),
+                has_range: lhs.has_range,
+                hi: lhs.hi,
+                lo: lhs.lo,
+                is_bit: lhs.is_bit,
+                bit_idx: lhs.bit_idx,
+                has_bit_expr: lhs.has_bit_expr,
+            }
+            let nrhs = rewrite_expr(mut d, rhs, prefix, params)
+            let nid = d.stmts.len()
+            d.stmts.push(.Assign { lhs: nlhs, rhs: nrhs, nonblocking, line })
+            nid
+        },
+        .If { cond, then_s, else_s, has_else, line } => {
+            let nc = rewrite_expr(mut d, cond, prefix, params)
+            let nt = rewrite_stmt(mut d, then_s, prefix, params)
+            let ne = if has_else { rewrite_stmt(mut d, else_s, prefix, params) } else { 0 }
+            let nid = d.stmts.len()
+            d.stmts.push(.If { cond: nc, then_s: nt, else_s: ne, has_else, line })
+            nid
+        },
+        .Case { expr, arms, line } => {
+            let ne = rewrite_expr(mut d, expr, prefix, params)
+            let narms: Vec<reddysim.ast.CaseArm> = []
+            for arm in arms {
+                let nm: Vec<u64> = []
+                for m in arm.matches {
+                    nm.push(rewrite_expr(mut d, m, prefix, params))
+                }
+                let nb = rewrite_stmt(mut d, arm.body, prefix, params)
+                narms.push(reddysim.ast.CaseArm { matches: nm, is_default: arm.is_default, body: nb })
+            }
+            let nid = d.stmts.len()
+            d.stmts.push(.Case { expr: ne, arms: narms, line })
+            nid
+        },
+    }
+}
+
+priv fn eval_param(d: FlatDesign, id: u64, params: Map<str, u64>) -> u64 {
+    match d.exprs[id] {
+        .Num(lit) => lit.value,
+        .Ident(name) => params.lookup(name) ?? 0,
+        .Unary { op, rhs } => {
+            let v = eval_param(d, rhs, params)
+            match op { .Neg => 0u64 - v, .BitNot => ~v, _ => v }
+        },
+        .Binary { op, lhs, rhs } => {
+            let a = eval_param(d, lhs, params)
+            let b = eval_param(d, rhs, params)
+            match op {
+                .Add => a + b,
+                .Sub => a - b,
+                .Mul => a * b,
+                .Div => if b == 0 { 0 } else { a / b },
+                .Shl => if b >= 64 { 0 } else { a << b },
+                .Shr => if b >= 64 { 0 } else { a >> b },
+                _ => 0,
+            }
+        },
+        _ => 0,
+    }
+}
+
+priv fn flatten_module(
+    mut d: FlatDesign,
+    mods: [reddysim.ast.Module],
+    mod_map: Map<str, u64>,
+    mod_idx: u64,
+    prefix: str,
+    overrides: Map<str, u64>,
+    depth: u64,
+) {
+    if depth > 32 {
+        d.diags.push(reddysim.ast.diag_err(0, 0, "module instantiation depth exceeded (recursive module?)"))
+        return
+    }
+    let m = mods[mod_idx]
+
+    // Resolve parameters
+    let params: Map<str, u64> = Map.new()
+    for p in m.params {
+        let v = overrides.lookup(p.name) ?? eval_param(d, p.value_expr, params)
+        params.insert(p.name.clone(), v)
+    }
+
+    // Add nets as FlatSignals
+    for n in m.nets {
+        let qname = qualify(prefix, n.name)
+        let w = if n.msb >= n.lsb { (n.msb - n.lsb) + 1 } else { (n.lsb - n.msb) + 1 }
+        if !d.sig_map.contains(qname) {
+            let id = d.signals.len()
+            let dir = if prefix == "" { n.dir } else { reddysim.ast.PortDir.Internal }
+            d.sig_map.insert(qname.clone(), id)
+            d.signals.push(FlatSignal {
+                id,
+                name: qname,
+                width: w,
+                dir,
+                kind: n.kind,
+                is_signed: n.is_signed,
+                msb: n.msb,
+                lsb: n.lsb,
+            })
+        }
+    }
+
+    // Add continuous assignments
+    for ca in m.assigns {
+        let nlhs = reddysim.ast.LValue {
+            name: qualify(prefix, ca.lhs.name),
+            has_range: ca.lhs.has_range,
+            hi: ca.lhs.hi,
+            lo: ca.lhs.lo,
+            is_bit: ca.lhs.is_bit,
+            bit_idx: ca.lhs.bit_idx,
+            has_bit_expr: ca.lhs.has_bit_expr,
+        }
+        let nrhs = rewrite_expr(mut d, ca.rhs, prefix, params)
+        d.assigns.push(FlatAssign { lhs: nlhs, rhs: nrhs, line: ca.line })
+    }
+
+    // Add always blocks
+    for blk in m.always_blocks {
+        let nsens: Vec<reddysim.ast.SensItem> = []
+        for si in blk.sens {
+            let qsig = qualify(prefix, si.signal)
+            nsens.push(reddysim.ast.SensItem { edge: si.edge, signal: qsig })
+        }
+        let nbody = rewrite_stmt(mut d, blk.body, prefix, params)
+        let fblk = FlatAlways { kind: blk.kind, sens: nsens, body: nbody, line: blk.line }
+        match blk.kind {
+            .Comb => d.comb_blocks.push(move fblk),
+            .Seq => d.seq_blocks.push(move fblk),
+        }
+    }
+
+    // Recurse into submodule instances
+    for inst in m.insts {
+        let Some(sub_idx) = mod_map.lookup(inst.mod_name) else {
+            d.diags.push(reddysim.ast.diag_err(inst.line, 0, "unknown module '${inst.mod_name}' for instance '${inst.inst_name}'"))
+            continue
+        }
+        let sub_mod = mods[sub_idx]
+        let sub_prefix = qualify(prefix, inst.inst_name)
+
+        // Resolve parameter overrides for child
+        let sub_overrides: Map<str, u64> = Map.new()
+        for pi in 0..inst.param_overrides.len() {
+            let ov = inst.param_overrides[pi]
+            let val = eval_param(d, ov.expr, params)
+            if ov.name != "" {
+                sub_overrides.insert(ov.name.clone(), val)
+            } else if pi < sub_mod.params.len() {
+                sub_overrides.insert(sub_mod.params[pi].name.clone(), val)
+            }
+        }
+
+        // Flatten child first so all child port signals exist
+        flatten_module(mut d, mods, mod_map, sub_idx, sub_prefix, sub_overrides, depth + 1)
+
+        // Collect child port names in declaration order for positional binding
+        let sub_ports: Vec<reddysim.ast.NetDecl> = []
+        for net in sub_mod.nets {
+            if !(net.dir is .Internal) {
+                sub_ports.push(net.clone())
+            }
+        }
+
+        // Connect parent <-> child ports via synthesized continuous assigns
+        for ci in 0..inst.conns.len() {
+            let conn = inst.conns[ci]
+            let target_port: Option<reddysim.ast.NetDecl> = .None
+            if conn.port_name != "" {
+                for sp in sub_ports {
+                    if sp.name == conn.port_name {
+                        target_port = .Some(sp.clone())
+                        break
+                    }
+                }
+            } else if ci < sub_ports.len() {
+                target_port = .Some(sub_ports[ci].clone())
+            }
+
+            let Some(port) = target_port else {
+                d.diags.push(reddysim.ast.diag_err(conn.line, 0, "unknown port '${conn.port_name}' on instance '${inst.inst_name}'"))
+                continue
+            }
+
+            let child_sig = qualify(sub_prefix, port.name)
+            if port.dir is .Input {
+                let parent_expr = rewrite_expr(mut d, conn.expr, prefix, params)
+                d.assigns.push(FlatAssign {
+                    lhs: reddysim.ast.simple_lvalue(child_sig),
+                    rhs: parent_expr,
+                    line: conn.line,
+                })
+            } else {
+                // Output / Inout: connect child_sig -> parent lvalue (if parent expr is ident/select)
+                let child_expr = d.exprs.len()
+                d.exprs.push(.Ident(child_sig))
+                match d.exprs[conn.expr] {
+                    .Ident(pname) => {
+                        d.assigns.push(FlatAssign {
+                            lhs: reddysim.ast.simple_lvalue(qualify(prefix, pname)),
+                            rhs: child_expr,
+                            line: conn.line,
+                        })
+                    },
+                    .BitSelect { name, idx } => {
+                        let bidx = eval_param(d, idx, params)
+                        d.assigns.push(FlatAssign {
+                            lhs: reddysim.ast.LValue {
+                                name: qualify(prefix, name),
+                                has_range: false,
+                                hi: 0,
+                                lo: 0,
+                                is_bit: true,
+                                bit_idx: bidx,
+                                has_bit_expr: true,
+                            },
+                            rhs: child_expr,
+                            line: conn.line,
+                        })
+                    },
+                    .PartSelect { name, hi, lo } => {
+                        d.assigns.push(FlatAssign {
+                            lhs: reddysim.ast.LValue {
+                                name: qualify(prefix, name),
+                                has_range: true,
+                                hi,
+                                lo,
+                                is_bit: false,
+                                bit_idx: 0,
+                                has_bit_expr: false,
+                            },
+                            rhs: child_expr,
+                            line: conn.line,
+                        })
+                    },
+                    _ => {
+                        d.diags.push(reddysim.ast.diag_warn(conn.line, 0, "ignoring unsupported output connection on '${inst.inst_name}.${port.name}'"))
+                    },
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_expr_reads(d: FlatDesign, id: u64, mut reads: Set<str>, line: u64, mut diags: Vec<reddysim.ast.Diag>) {
+    match d.exprs[id] {
+        .Num(_) => {},
+        .Ident(name) => {
+            if !d.sig_map.contains(name) {
+                diags.push(reddysim.ast.diag_err(line, 0, "undeclared signal '$name'"))
+            }
+            let _ = reads.insert(name.clone())
+        },
+        .BitSelect { name, idx } => {
+            if !d.sig_map.contains(name) {
+                diags.push(reddysim.ast.diag_err(line, 0, "undeclared signal '$name'"))
+            }
+            let _ = reads.insert(name.clone())
+            collect_expr_reads(d, idx, mut reads, line, mut diags)
+        },
+        .PartSelect { name, .. } => {
+            if !d.sig_map.contains(name) {
+                diags.push(reddysim.ast.diag_err(line, 0, "undeclared signal '$name'"))
+            }
+            let _ = reads.insert(name.clone())
+        },
+        .Unary { rhs, .. } => collect_expr_reads(d, rhs, mut reads, line, mut diags),
+        .Binary { lhs, rhs, .. } => {
+            collect_expr_reads(d, lhs, mut reads, line, mut diags)
+            collect_expr_reads(d, rhs, mut reads, line, mut diags)
+        },
+        .Ternary { cond, then_e, else_e } => {
+            collect_expr_reads(d, cond, mut reads, line, mut diags)
+            collect_expr_reads(d, then_e, mut reads, line, mut diags)
+            collect_expr_reads(d, else_e, mut reads, line, mut diags)
+        },
+        .Concat(items) => {
+            for it in items { collect_expr_reads(d, it, mut reads, line, mut diags) }
+        },
+        .Repeat { elem, .. } => collect_expr_reads(d, elem, mut reads, line, mut diags),
+    }
+}
+
+priv fn collect_stmt_rw(d: FlatDesign, id: u64, mut reads: Set<str>, mut writes: Set<str>, mut diags: Vec<reddysim.ast.Diag>) {
+    match d.stmts[id] {
+        .Empty => {},
+        .Block(items) => {
+            for it in items { collect_stmt_rw(d, it, mut reads, mut writes, mut diags) }
+        },
+        .Assign { lhs, rhs, line, .. } => {
+            if !d.sig_map.contains(lhs.name) {
+                diags.push(reddysim.ast.diag_err(line, 0, "undeclared signal '${lhs.name}'"))
+            }
+            let _ = writes.insert(lhs.name.clone())
+            collect_expr_reads(d, rhs, mut reads, line, mut diags)
+        },
+        .If { cond, then_s, else_s, has_else, line } => {
+            collect_expr_reads(d, cond, mut reads, line, mut diags)
+            collect_stmt_rw(d, then_s, mut reads, mut writes, mut diags)
+            if has_else { collect_stmt_rw(d, else_s, mut reads, mut writes, mut diags) }
+        },
+        .Case { expr, arms, line } => {
+            collect_expr_reads(d, expr, mut reads, line, mut diags)
+            for arm in arms {
+                for m in arm.matches { collect_expr_reads(d, m, mut reads, line, mut diags) }
+                collect_stmt_rw(d, arm.body, mut reads, mut writes, mut diags)
+            }
+        },
+    }
+}
+
+priv fn check_and_schedule(mut d: FlatDesign) {
+    let local_diags: Vec<reddysim.ast.Diag> = []
+    let n_assigns = d.assigns.len()
+    let n_comb = d.comb_blocks.len()
+    let total_comb = n_assigns + n_comb
+
+    let item_refs: Vec<CombItemRef> = []
+    let item_reads: Vec<Set<str>> = []
+    let item_writes: Vec<Set<str>> = []
+    let item_lines: Vec<u64> = []
+    let full_driver_count: Map<str, u64> = Map.new()
+
+    // Collect reads/writes for continuous assigns
+    for i in 0..n_assigns {
+        let ca = d.assigns[i]
+        let reads: Set<str> = Set.new()
+        let writes: Set<str> = Set.new()
+        if !d.sig_map.contains(ca.lhs.name) {
+            local_diags.push(reddysim.ast.diag_err(ca.line, 0, "undeclared signal '${ca.lhs.name}'"))
+        }
+        let _ = writes.insert(ca.lhs.name.clone())
+        if !ca.lhs.is_bit && !ca.lhs.has_range {
+            let prev = full_driver_count.lookup(ca.lhs.name) ?? 0
+            full_driver_count.insert(ca.lhs.name.clone(), prev + 1)
+            if prev >= 1 {
+                local_diags.push(reddysim.ast.diag_warn(ca.line, 0, "signal '${ca.lhs.name}' has multiple full drivers"))
+            }
+        }
+        collect_expr_reads(d, ca.rhs, mut reads, ca.line, mut local_diags)
+        item_refs.push(.Assign(i))
+        item_reads.push(move reads)
+        item_writes.push(move writes)
+        item_lines.push(ca.line)
+    }
+
+    // Collect reads/writes for always_comb blocks
+    for i in 0..n_comb {
+        let cb = d.comb_blocks[i]
+        let reads: Set<str> = Set.new()
+        let writes: Set<str> = Set.new()
+        collect_stmt_rw(d, cb.body, mut reads, mut writes, mut local_diags)
+        item_refs.push(.CombBlock(i))
+        item_reads.push(move reads)
+        item_writes.push(move writes)
+        item_lines.push(cb.line)
+    }
+
+    // Check sequential blocks + collect clocks
+    let clock_set: Set<str> = Set.new()
+    for sb in d.seq_blocks {
+        let reads: Set<str> = Set.new()
+        let writes: Set<str> = Set.new()
+        collect_stmt_rw(d, sb.body, mut reads, mut writes, mut local_diags)
+        for si in sb.sens {
+            if !d.sig_map.contains(si.signal) {
+                local_diags.push(reddysim.ast.diag_err(sb.line, 0, "undeclared sensitivity signal '${si.signal}'"))
+            }
+            if si.edge is .Posedge {
+                if !clock_set.contains(si.signal) {
+                    let _ = clock_set.insert(si.signal.clone())
+                    d.clocks.push(si.signal.clone())
+                }
+            }
+        }
+    }
+
+    // Map signal -> list of combinational items that write it
+    let writer_map: Map<str, Vec<u64>> = Map.new()
+    for idx in 0..total_comb {
+        for sig in item_writes[idx].items_view() {
+            let list = writer_map.lookup(sig) ?? []
+            list.push(idx)
+            writer_map.insert(sig.clone(), move list)
+        }
+    }
+
+    // 3-color DFS topological sort + combinational loop detection
+    // state: 0 = unvisited, 1 = visiting, 2 = done
+    let state: Vec<u8> = Vec.filled(total_comb, 0u8)
+    let order: Vec<CombItemRef> = []
+    let loop_reported = false
+
+    for i in 0..total_comb {
+        if state[i] == 0u8 {
+            topo_dfs(i, item_refs, item_reads, item_lines, writer_map, mut state, mut order, mut local_diags, mut loop_reported)
+        }
+    }
+
+    d.comb_order = move order
+    for diag in move local_diags {
+        d.diags.push(move diag)
+    }
+}
+
+priv fn topo_dfs(
+    u: u64,
+    refs: [CombItemRef],
+    reads: [Set<str>],
+    lines: [u64],
+    writer_map: Map<str, Vec<u64>>,
+    mut state: Vec<u8>,
+    mut order: Vec<CombItemRef>,
+    mut diags: Vec<reddysim.ast.Diag>,
+    mut loop_reported: bool,
+) {
+    state[u] = 1u8
+    for sig in reads[u].items_view() {
+        if writer_map.get_view(sig) is .Some(writers) {
+            for w in writers {
+                let dep = w
+                if dep == u {
+                    if !loop_reported {
+                        loop_reported = true
+                        diags.push(reddysim.ast.diag_err(lines[u], 0, "combinational loop detected on signal '$sig'"))
+                    }
+                } else if state[dep] == 1u8 {
+                    if !loop_reported {
+                        loop_reported = true
+                        diags.push(reddysim.ast.diag_err(lines[u], 0, "combinational loop detected involving signal '$sig'"))
+                    }
+                } else if state[dep] == 0u8 {
+                    topo_dfs(dep, refs, reads, lines, writer_map, mut state, mut order, mut diags, mut loop_reported)
+                }
+            }
+        }
+    }
+    state[u] = 2u8
+    order.push(refs[u])
+}

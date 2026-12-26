@@ -1,0 +1,505 @@
+namespace reddysim.wave
+
+pub struct ViewerState {
+    cursor_t: u64,
+    has_marker: bool,
+    marker_t: u64,
+    view_start: u64,
+    view_span: u64,
+    selected: u64,
+    scroll_y: u64,
+    cols: u64,
+    rows: u64,
+    use_color: bool,
+    quit: bool,
+}
+
+pub fn ViewerState.new(wave: reddysim.vcd.WaveData, cols: u64, rows: u64, use_color: bool) -> ViewerState {
+    let span = if wave.end_time > wave.start_time { wave.end_time - wave.start_time } else { 10 }
+    ViewerState {
+        cursor_t: wave.start_time,
+        has_marker: false,
+        marker_t: wave.start_time,
+        view_start: wave.start_time,
+        view_span: span,
+        selected: 0,
+        scroll_y: 0,
+        cols: if cols < 50 { 50 } else { cols },
+        rows: if rows < 12 { 12 } else { rows },
+        use_color,
+        quit: false,
+    }
+}
+
+priv fn ViewerState.wave_cols(st: ViewerState, name_col_w: u64) -> u64 {
+    if st.cols > (name_col_w + 2) { st.cols - (name_col_w + 2) } else { 20 }
+}
+
+priv fn ViewerState.ensure_cursor_visible(mut st: ViewerState) {
+    let view_end = st.view_start + st.view_span
+    if st.cursor_t < st.view_start {
+        st.view_start = st.cursor_t
+    } else if st.cursor_t > view_end {
+        st.view_start = st.cursor_t - st.view_span
+    }
+}
+
+pub fn ViewerState.fit_all(mut st: ViewerState, wave: reddysim.vcd.WaveData) {
+    st.view_start = wave.start_time
+    st.view_span = if wave.end_time > wave.start_time { wave.end_time - wave.start_time } else { 10 }
+}
+
+pub fn ViewerState.zoom_in(mut st: ViewerState) {
+    if st.view_span <= 4 { return }
+    let next_span = (st.view_span * 2) / 3
+    if next_span < 4 { next_span = 4 }
+    let half = next_span / 2
+    st.view_start = if st.cursor_t > half { st.cursor_t - half } else { 0 }
+    st.view_span = next_span
+}
+
+pub fn ViewerState.zoom_out(mut st: ViewerState, wave: reddysim.vcd.WaveData) {
+    let full = if wave.end_time > wave.start_time { wave.end_time - wave.start_time } else { 10 }
+    let next_span = (st.view_span * 3) / 2
+    if next_span >= full {
+        st.fit_all(wave)
+        return
+    }
+    let half = next_span / 2
+    st.view_start = if st.cursor_t > half { st.cursor_t - half } else { 0 }
+    st.view_span = next_span
+}
+
+pub fn ViewerState.step_cursor(mut st: ViewerState, wave: reddysim.vcd.WaveData, dir_right: bool) {
+    let step = st.view_span / 24
+    if step == 0 { step = 1 }
+    if dir_right {
+        let nt = st.cursor_t + step
+        st.cursor_t = if nt <= wave.end_time { nt } else { wave.end_time }
+    } else {
+        st.cursor_t = if st.cursor_t > (wave.start_time + step) { st.cursor_t - step } else { wave.start_time }
+    }
+    st.ensure_cursor_visible()
+}
+
+pub fn ViewerState.pan(mut st: ViewerState, wave: reddysim.vcd.WaveData, dir_right: bool) {
+    let delta = st.view_span / 4
+    if delta == 0 { delta = 1 }
+    if dir_right {
+        let max_start = if wave.end_time > st.view_span { wave.end_time - st.view_span } else { wave.start_time }
+        let ns = st.view_start + delta
+        st.view_start = if ns <= max_start { ns } else { max_start }
+    } else {
+        st.view_start = if st.view_start > (wave.start_time + delta) { st.view_start - delta } else { wave.start_time }
+    }
+}
+
+pub fn ViewerState.handle_key(mut st: ViewerState, mut wave: reddysim.vcd.WaveData, key: str) {
+    let n_sigs = wave.signals.len()
+    if key == "q" || key == "Q" || key == "\x1b" {
+        st.quit = true
+    } else if key == "j" || key == "\x1b[B" {
+        if n_sigs > 0 && st.selected + 1 < n_sigs {
+            st.selected += 1
+            let body_h = if st.rows > 6 { st.rows - 6 } else { 6 }
+            if st.selected >= st.scroll_y + body_h {
+                st.scroll_y = (st.selected + 1) - body_h
+            }
+        }
+    } else if key == "k" || key == "\x1b[A" {
+        if st.selected > 0 {
+            st.selected -= 1
+            if st.selected < st.scroll_y {
+                st.scroll_y = st.selected
+            }
+        }
+    } else if key == "l" || key == "\x1b[C" {
+        st.step_cursor(wave, true)
+    } else if key == "h" || key == "\x1b[D" {
+        st.step_cursor(wave, false)
+    } else if key == "L" {
+        st.pan(wave, true)
+    } else if key == "H" {
+        st.pan(wave, false)
+    } else if key == "+" || key == "=" {
+        st.zoom_in()
+    } else if key == "-" || key == "_" {
+        st.zoom_out(wave)
+    } else if key == "f" || key == "F" {
+        st.fit_all(wave)
+    } else if key == "m" || key == "M" {
+        if st.has_marker && st.marker_t == st.cursor_t {
+            st.has_marker = false
+        } else {
+            st.has_marker = true
+            st.marker_t = st.cursor_t
+        }
+    } else if key == "g" {
+        st.cursor_t = wave.start_time
+        st.ensure_cursor_visible()
+    } else if key == "G" {
+        st.cursor_t = wave.end_time
+        st.ensure_cursor_visible()
+    } else if key == "n" {
+        if n_sigs > 0 && st.selected < n_sigs {
+            if wave.signals[st.selected].next_edge(st.cursor_t) is .Some(nt) {
+                st.cursor_t = nt
+                st.ensure_cursor_visible()
+            }
+        }
+    } else if key == "p" {
+        if n_sigs > 0 && st.selected < n_sigs {
+            if wave.signals[st.selected].prev_edge(st.cursor_t) is .Some(pt) {
+                st.cursor_t = pt
+                st.ensure_cursor_visible()
+            }
+        }
+    } else if key == "r" || key == "R" {
+        if n_sigs > 0 && st.selected < n_sigs {
+            let nr = wave.signals[st.selected].radix.next()
+            wave.signals[st.selected].radix = nr
+        }
+    }
+}
+
+priv fn c_code(use_color: bool, code: str) -> str {
+    if use_color { code.clone() } else { "" }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        let cut = s.floor_char_boundary(width)
+        return s[0..cut].clone()
+    }
+    let out = s.clone()
+    for _ in s.len()..width { out.push(" ") }
+    move out
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width {
+        let cut = s.floor_char_boundary(width)
+        return s[0..cut].clone()
+    }
+    let out = ""
+    for _ in s.len()..width { out.push(" ") }
+    out.push(s)
+    move out
+}
+
+priv fn fmt_u64(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    move s
+}
+
+priv fn col_to_time(st: ViewerState, col: u64, wave_w: u64) -> u64 {
+    if wave_w <= 1 { return st.view_start }
+    st.view_start + ((col * st.view_span) / (wave_w - 1))
+}
+
+priv fn time_to_col(st: ViewerState, t: u64, wave_w: u64) -> Option<u64> {
+    let view_end = st.view_start + st.view_span
+    if t < st.view_start || t > view_end || st.view_span == 0 {
+        return .None
+    }
+    let c = ((t - st.view_start) * (wave_w - 1)) / st.view_span
+    .Some(if c < wave_w { c } else { wave_w - 1 })
+}
+
+priv fn render_signal_wave(
+    sig: reddysim.vcd.WaveSignal,
+    st: ViewerState,
+    wave_w: u64,
+    cursor_col: Option<u64>,
+    marker_col: Option<u64>,
+) -> str {
+    let rst = c_code(st.use_color, "\x1b[0m")
+    let c_hi = c_code(st.use_color, "\x1b[38;5;78m")
+    let c_lo = c_code(st.use_color, "\x1b[38;5;67m")
+    let c_edge = c_code(st.use_color, "\x1b[38;5;221m")
+    let c_bus = c_code(st.use_color, "\x1b[38;5;111m")
+    let c_xz = c_code(st.use_color, "\x1b[38;5;203m")
+    let c_cur = c_code(st.use_color, "\x1b[48;5;53m\x1b[38;5;219m")
+    let c_mrk = c_code(st.use_color, "\x1b[38;5;214m")
+
+    // Pre-sample each column's time range
+    let out = ""
+    if sig.width == 1 {
+        let prev_v: Option<reddysim.vcd.WaveVal> = .None
+        for c in 0..wave_w {
+            let t0 = col_to_time(st, c, wave_w)
+            let t1 = if (c + 1) < wave_w { col_to_time(st, c + 1, wave_w) } else { t0 }
+            let v = sig.value_at(t1)
+            let is_cur = cursor_col is .Some(cc) && cc == c
+            let is_mrk = marker_col is .Some(mc) && mc == c
+
+            // Check if a transition happened inside (t0, t1]
+            let edge_in_col = false
+            if prev_v is .Some(pv) && v is .Some(cv) && pv != cv {
+                edge_in_col = true
+            } else if c > 0 {
+                if sig.next_edge(t0) is .Some(nt) && nt <= t1 {
+                    edge_in_col = true
+                }
+            }
+
+            let glyph = " "
+            let color = c_lo
+            if v is .None {
+                glyph = "·"
+                color = c_lo
+            } else if v is .Some(cv) {
+                if cv.is_x || cv.is_z {
+                    glyph = "╳"
+                    color = c_xz
+                } else if edge_in_col {
+                    color = c_edge
+                    if prev_v is .Some(pv) && (pv.val & 1u64) == 0 && (cv.val & 1u64) == 1 {
+                        glyph = "╱"
+                    } else if prev_v is .Some(pv) && (pv.val & 1u64) == 1 && (cv.val & 1u64) == 0 {
+                        glyph = "╲"
+                    } else {
+                        glyph = "┼"
+                    }
+                } else if (cv.val & 1u64) == 1 {
+                    glyph = "▔"
+                    color = c_hi
+                } else {
+                    glyph = "▁"
+                    color = c_lo
+                }
+            }
+
+            if is_cur {
+                out.push("${c_cur}$glyph$rst")
+            } else if is_mrk && glyph == " " {
+                out.push("${c_mrk}┊$rst")
+            } else {
+                out.push("$color$glyph$rst")
+            }
+            prev_v = v
+        }
+        return move out
+    }
+
+    // Multi-bit bus: group contiguous columns with equal value and draw inline labels
+    let col_vals: Vec<Option<reddysim.vcd.WaveVal>> = []
+    for c in 0..wave_w {
+        let t = col_to_time(st, c, wave_w)
+        col_vals.push(sig.value_at(t))
+    }
+
+    let c: u64 = 0
+    while c < wave_w {
+        let start = c
+        let v0 = col_vals[c]
+        while c < wave_w && col_vals[c] == v0 {
+            c += 1
+        }
+        let seg_len = c - start
+        let label = match v0 {
+            .Some(wv) => reddysim.vcd.format_val(wv, sig.width, sig.radix),
+            .None => "",
+        }
+        let is_xz = match v0 {
+            .Some(wv) => wv.is_x || wv.is_z,
+            .None => false,
+        }
+        let base_col = if is_xz { c_xz } else { c_bus }
+
+        for offset in 0..seg_len {
+            let col_idx = start + offset
+            let is_cur = cursor_col is .Some(cc) && cc == col_idx
+            let is_mrk = marker_col is .Some(mc) && mc == col_idx
+            let ch = "═"
+            let col_esc = base_col
+            if v0 is .None {
+                ch = "·"
+                col_esc = c_lo
+            } else if is_xz {
+                ch = "╳"
+            } else if offset == 0 && start > 0 {
+                ch = "◆"
+                col_esc = c_edge
+            } else if seg_len >= (label.len() + 2) {
+                let inner_pos = offset
+                let pad_l = (seg_len - label.len()) / 2
+                if inner_pos >= pad_l && inner_pos < (pad_l + label.len()) {
+                    let li = inner_pos - pad_l
+                    ch = label[li..(li + 1)].clone()
+                }
+            }
+            if is_cur {
+                out.push("${c_cur}$ch$rst")
+            } else if is_mrk && ch == "═" {
+                out.push("${c_mrk}┊$rst")
+            } else {
+                out.push("$col_esc$ch$rst")
+            }
+        }
+    }
+    move out
+}
+
+/// Renders one complete Surfer-style frame (suitable for live TUI or static output).
+pub fn render(st: ViewerState, wave: reddysim.vcd.WaveData) -> str {
+    let rst = c_code(st.use_color, "\x1b[0m")
+    let c_hdr = c_code(st.use_color, "\x1b[1;48;5;124m\x1b[38;5;231m")
+    let c_dim = c_code(st.use_color, "\x1b[38;5;245m")
+    let c_sel = c_code(st.use_color, "\x1b[1;48;5;237m\x1b[38;5;231m")
+    let c_val = c_code(st.use_color, "\x1b[38;5;222m")
+    let c_cur_hdr = c_code(st.use_color, "\x1b[38;5;219m")
+    let c_mrk_hdr = c_code(st.use_color, "\x1b[38;5;214m")
+    let c_bar = c_code(st.use_color, "\x1b[48;5;235m\x1b[38;5;250m")
+
+    // Compute pinned left signal column width
+    let max_name: u64 = 12
+    for sig in wave.signals {
+        if sig.name.len() > max_name { max_name = sig.name.len() }
+    }
+    if max_name > 22 { max_name = 22 }
+    let val_col_w: u64 = 10
+    let name_col_w = 2 + max_name + 1 + 4 + 1 + val_col_w // "▸ name [8b] 0xFF      "
+    let wave_w = st.wave_cols(name_col_w)
+    let cursor_col = time_to_col(st, st.cursor_t, wave_w)
+    let marker_col: Option<u64> = if st.has_marker { time_to_col(st, st.marker_t, wave_w) } else { .None }
+
+    let out = ""
+    // Header bar
+    let delta_str = if st.has_marker {
+        let dt = if st.cursor_t >= st.marker_t { st.cursor_t - st.marker_t } else { st.marker_t - st.cursor_t }
+        "  m=${st.marker_t}  Δt=$dt"
+    } else { "" }
+    let hdr_text = " REDDY SIM wave  │  ${wave.title}  │  ${wave.timescale}  │  t=${st.cursor_t} [${st.view_start}..${st.view_start + st.view_span}]$delta_str"
+    out.push("${c_hdr}${pad_right(hdr_text, st.cols)}$rst\n")
+
+    // Time ruler row
+    let ruler_left = pad_right("  Signal", name_col_w)
+    let ruler_chars = ""
+    let tick_step = wave_w / 6
+    if tick_step < 8 { tick_step = 8 }
+    let c: u64 = 0
+    while c < wave_w {
+        if (c % tick_step) == 0 {
+            let lbl = "${col_to_time(st, c, wave_w)}"
+            if c + lbl.len() <= wave_w {
+                ruler_chars.push(lbl)
+                c += lbl.len()
+                continue
+            }
+        }
+        ruler_chars.push(" ")
+        c += 1
+    }
+    out.push("${c_dim}$ruler_left$rst  ${c_dim}$ruler_chars$rst\n")
+
+    // Tick line with cursor & marker indicators
+    let tick_line = ""
+    for col in 0..wave_w {
+        if cursor_col is .Some(cc) && cc == col {
+            tick_line.push("${c_cur_hdr}▼$rst")
+        } else if marker_col is .Some(mc) && mc == col {
+            tick_line.push("${c_mrk_hdr}▽$rst")
+        } else if (col % tick_step) == 0 {
+            tick_line.push("${c_dim}┬$rst")
+        } else {
+            tick_line.push("${c_dim}─$rst")
+        }
+    }
+    out.push("${c_dim}${pad_right("  Name [w] Value", name_col_w)}  $rst$tick_line\n")
+
+    // Signal rows
+    let body_h = if st.rows > 6 { st.rows - 6 } else { wave.signals.len() }
+    let end_y = st.scroll_y + body_h
+    if end_y > wave.signals.len() { end_y = wave.signals.len() }
+
+    for i in st.scroll_y..end_y {
+        let sig = wave.signals[i]
+        let is_sel = i == st.selected
+        let ptr = if is_sel { "▸ " } else { "  " }
+        let w_tag = if sig.width == 1 { " 1b" } else { "${pad_left(fmt_u64(sig.width), 2)}b" }
+        let cur_val_s = match sig.value_at(st.cursor_t) {
+            .Some(wv) => reddysim.vcd.format_val(wv, sig.width, sig.radix),
+            .None => "-",
+        }
+        let left_plain = "$ptr${pad_right(sig.name, max_name)} $w_tag ${pad_right(cur_val_s, val_col_w)}"
+        if is_sel {
+            out.push("$c_sel$left_plain$rst${c_dim}│ $rst")
+        } else {
+            out.push("$ptr${pad_right(sig.name, max_name)} ${c_dim}$w_tag$rst $c_val${pad_right(cur_val_s, val_col_w)}$rst${c_dim}│ $rst")
+        }
+        out.push(render_signal_wave(sig, st, wave_w, cursor_col, marker_col))
+        out.push("\n")
+    }
+
+    if wave.signals.len() == 0 {
+        out.push("  (no signals in VCD)\n")
+    }
+
+    // Selected signal status line + keybind hint bar
+    let sel_info = if wave.signals.len() > 0 && st.selected < wave.signals.len() {
+        let s = wave.signals[st.selected]
+        " sel: ${s.name} [${s.width}b] radix=${s.radix.label()} edges=${s.changes.len()}"
+    } else { "" }
+    out.push("${c_dim}${pad_right(sel_info, st.cols)}$rst\n")
+    let help = " j/k:sig h/l:cur H/L:pan +/-:zoom f:fit n/p:edge r:radix m:mark g/G:ends q:quit"
+    out.push("${c_bar}${pad_right(help, st.cols)}$rst\n")
+    move out
+}
+
+pub fn render_static(wave: reddysim.vcd.WaveData, cols: u64, use_color: bool) -> str {
+    let rows = wave.signals.len() + 6
+    let st = ViewerState.new(wave, cols, rows, use_color)
+    st.cursor_t = wave.start_time + ((wave.end_time - wave.start_time) / 2)
+    render(st, wave)
+}
+
+priv fn decode_key(buf: [u8]) -> str {
+    if buf.len() == 0 { return "" }
+    if buf[0] == 27u8 && buf.len() >= 3 && buf[1] == 91u8 {
+        if buf[2] == 65u8 { return "\x1b[A" }
+        if buf[2] == 66u8 { return "\x1b[B" }
+        if buf[2] == 67u8 { return "\x1b[C" }
+        if buf[2] == 68u8 { return "\x1b[D" }
+    }
+    if buf[0] == 27u8 { return "\x1b" }
+    std.text.from_utf8_slice(buf[0..1]) catch { std.Malformed { .. } => "?" }
+}
+
+/// Runs the interactive Surfer-style waveform viewer in raw terminal mode.
+pub fn run_interactive(mut wave: reddysim.vcd.WaveData, use_color: bool) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let stdin_fd = std.os.from_raw(0)
+    let saved_mode = try {
+        std.sys.Tty.raw_mode(stdin_fd)?
+    } catch {
+        e => {
+            let _ = std.os.into_raw(move stdin_fd)
+            fail e
+        },
+    }
+    let ws = std.sys.Tty.winsize(stdin_fd) catch {
+        std.sys.IoError { .. } => std.sys.Winsize { rows: 24, cols: 100, x_pixels: 0, y_pixels: 0 },
+    }
+    defer {
+        std.sys.Tty.restore(stdin_fd, saved_mode) catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("wave: restore failed on $path") } }
+        std.sys.Stdio.write_out("\x1b[?25h\x1b[?1049l") catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("wave: exit screen failed") } }
+        let _ = std.os.into_raw(move stdin_fd)
+    }
+
+    let st = ViewerState.new(wave, ws.cols.to_u64(), ws.rows.to_u64(), use_color)
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l")?
+
+    let input = std.bytes.Bytes.with_capacity(16)
+    while !st.quit {
+        let frame = "\x1b[H\x1b[2J"
+        frame.push(render(st, wave))
+        std.sys.Stdio.write_out(frame)?
+
+        input.clear()
+        let n = std.sys.Stdio.read_in(mut input)?
+        if n == 0 { break }
+        let key = decode_key(input.view_of())
+        st.handle_key(mut wave, key)
+    }
+}

@@ -1,0 +1,417 @@
+namespace reddysim.codegen
+
+priv fn sanitize_ident(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 36u8 || b == 46u8 { out.push("_") }
+        else { out.push(name[i..(i + 1)]) }
+    }
+    move out
+}
+
+priv fn c_type_for_width(w: u64) -> str {
+    if w <= 8 { "uint8_t" }
+    else if w <= 16 { "uint16_t" }
+    else if w <= 32 { "uint32_t" }
+    else { "uint64_t" }
+}
+
+priv fn blood_type_for_width(w: u64) -> str {
+    if w <= 8 { "u8" }
+    else if w <= 16 { "u16" }
+    else if w <= 32 { "u32" }
+    else { "u64" }
+}
+
+priv fn mask_hex(width: u64) -> str {
+    if width >= 64 { "0xFFFFFFFFFFFFFFFFULL" }
+    else {
+        let m = reddysim.ast.mask_bits(~0u64, width)
+        "${m}ULL"
+    }
+}
+
+priv fn emit_expr_c(design: reddysim.elab.FlatDesign, id: u64, state_prefix: str) -> str {
+    match design.exprs[id] {
+        .Num(lit) => "${lit.value}ULL",
+        .Ident(name) => "${state_prefix}${sanitize_ident(name)}",
+        .BitSelect { name, idx } => "((${state_prefix}${sanitize_ident(name)} >> (${emit_expr_c(design, idx, state_prefix)})) & 1ULL)",
+        .PartSelect { name, hi, lo } => {
+            let top = if hi >= lo { hi } else { lo }
+            let bot = if hi >= lo { lo } else { hi }
+            let w = (top - bot) + 1
+            "((${state_prefix}${sanitize_ident(name)} >> ${bot}U) & ${mask_hex(w)})"
+        },
+        .Unary { op, rhs } => {
+            let r = emit_expr_c(design, rhs, state_prefix)
+            match op {
+                .Pos => "(+$r)",
+                .Neg => "(0ULL - ($r))",
+                .BitNot => "(~($r))",
+                .LogNot => "(!($r))",
+                .RedAnd => {
+                    let w = reddysim.sim.expr_width(design, rhs)
+                    "((($r) & ${mask_hex(w)}) == ${mask_hex(w)} ? 1ULL : 0ULL)"
+                },
+                .RedOr => "(($r) != 0ULL ? 1ULL : 0ULL)",
+                .RedXor => "((uint64_t)(__builtin_popcountll($r) & 1))",
+            }
+        },
+        .Binary { op, lhs, rhs } => {
+            let a = emit_expr_c(design, lhs, state_prefix)
+            let b = emit_expr_c(design, rhs, state_prefix)
+            let op_s = match op {
+                .Add => "+",
+                .Sub => "-",
+                .Mul => "*",
+                .Div => "/",
+                .Mod => "%",
+                .BitAnd => "&",
+                .BitOr => "|",
+                .BitXor => "^",
+                .LogAnd => "&&",
+                .LogOr => "||",
+                .Shl | .Ashl => "<<",
+                .Shr | .Ashr => ">>",
+                .Eq => "==",
+                .Neq => "!=",
+                .Lt => "<",
+                .Le => "<=",
+                .Gt => ">",
+                .Ge => ">=",
+            }
+            if op is .Div { "(($b) == 0ULL ? 0ULL : (($a) / ($b)))" }
+            else if op is .Mod { "(($b) == 0ULL ? 0ULL : (($a) % ($b)))" }
+            else { "(($a) $op_s ($b))" }
+        },
+        .Ternary { cond, then_e, else_e } => {
+            "((${emit_expr_c(design, cond, state_prefix)}) ? (${emit_expr_c(design, then_e, state_prefix)}) : (${emit_expr_c(design, else_e, state_prefix)}))"
+        },
+        .Concat(items) => {
+            if items.len() == 0 { return "0ULL" }
+            let acc = "(${emit_expr_c(design, items[0], state_prefix)} & ${mask_hex(reddysim.sim.expr_width(design, items[0]))})"
+            for i in 1..items.len() {
+                let w = reddysim.sim.expr_width(design, items[i])
+                let e = emit_expr_c(design, items[i], state_prefix)
+                acc = "((($acc) << ${w}U) | (($e) & ${mask_hex(w)}))"
+            }
+            move acc
+        },
+        .Repeat { count, elem } => {
+            if count == 0 { return "0ULL" }
+            let w = reddysim.sim.expr_width(design, elem)
+            let e = emit_expr_c(design, elem, state_prefix)
+            let acc = "(($e) & ${mask_hex(w)})"
+            for _ in 1..count {
+                acc = "((($acc) << ${w}U) | (($e) & ${mask_hex(w)}))"
+            }
+            move acc
+        },
+    }
+}
+
+priv fn emit_lvalue_assign_c(design: reddysim.elab.FlatDesign, lhs: reddysim.ast.LValue, rhs_c: str, dst_prefix: str, indent: str) -> str {
+    let name = sanitize_ident(lhs.name)
+    let sw: u64 = if design.sig_id(lhs.name) is .Some(sid) { design.signals[sid].width } else { 64 }
+    let ct = c_type_for_width(sw)
+    if lhs.is_bit {
+        let mask = "(1ULL << ${lhs.bit_idx}U)"
+        "${indent}${dst_prefix}$name = ($ct)((((uint64_t)${dst_prefix}$name) & ~$mask) | (((uint64_t)($rhs_c) & 1ULL) << ${lhs.bit_idx}U));\n"
+    } else if lhs.has_range {
+        let top = if lhs.hi >= lhs.lo { lhs.hi } else { lhs.lo }
+        let bot = if lhs.hi >= lhs.lo { lhs.lo } else { lhs.hi }
+        let w = (top - bot) + 1
+        let fm = "(${mask_hex(w)} << ${bot}U)"
+        "${indent}${dst_prefix}$name = ($ct)((((uint64_t)${dst_prefix}$name) & ~$fm) | ((((uint64_t)($rhs_c)) & ${mask_hex(w)}) << ${bot}U));\n"
+    } else {
+        "${indent}${dst_prefix}$name = ($ct)(((uint64_t)($rhs_c)) & ${mask_hex(sw)});\n"
+    }
+}
+
+priv fn emit_stmt_c(design: reddysim.elab.FlatDesign, id: u64, rhs_prefix: str, dst_prefix: str, indent: str) -> str {
+    match design.stmts[id] {
+        .Empty => "",
+        .Block(items) => {
+            let out = ""
+            for it in items {
+                out.push(emit_stmt_c(design, it, rhs_prefix, dst_prefix, indent))
+            }
+            move out
+        },
+        .Assign { lhs, rhs, nonblocking, .. } => {
+            let rhs_c = emit_expr_c(design, rhs, rhs_prefix)
+            let target_prefix = if nonblocking && dst_prefix != "dut->" { dst_prefix } else { "dut->" }
+            emit_lvalue_assign_c(design, lhs, rhs_c, target_prefix, indent)
+        },
+        .If { cond, then_s, else_s, has_else, .. } => {
+            let next_in = indent.clone()
+            next_in.push("    ")
+            let out = "${indent}if (${emit_expr_c(design, cond, rhs_prefix)}) {\n"
+            out.push(emit_stmt_c(design, then_s, rhs_prefix, dst_prefix, next_in))
+            if has_else {
+                out.push("${indent}} else {\n")
+                out.push(emit_stmt_c(design, else_s, rhs_prefix, dst_prefix, next_in))
+            }
+            out.push("${indent}}\n")
+            move out
+        },
+        .Case { expr, arms, .. } => {
+            let next_in = indent.clone()
+            next_in.push("    ")
+            let out = "${indent}switch ((uint64_t)(${emit_expr_c(design, expr, rhs_prefix)})) {\n"
+            for arm in arms {
+                if arm.is_default {
+                    out.push("${indent}default: {\n")
+                } else {
+                    for m in arm.matches {
+                        out.push("${indent}case ${emit_expr_c(design, m, rhs_prefix)}:\n")
+                    }
+                    out.push("${indent}{\n")
+                }
+                out.push(emit_stmt_c(design, arm.body, rhs_prefix, dst_prefix, next_in))
+                out.push("${next_in}break;\n${indent}}\n")
+            }
+            out.push("${indent}}\n")
+            move out
+        },
+    }
+}
+
+/// Emits Verilator-style (V<top>.h, V<top>.c, V<top>_main.c).
+pub fn emit_c(design: reddysim.elab.FlatDesign, cycles: u64, clk_name: str, rst_name: str) -> (str, str, str) {
+    let cls = "V${sanitize_ident(design.top_name)}"
+    let guard = "${cls}_H"
+
+    let hdr = """
+// Generated by reddysim — C model header for module ${design.top_name}
+#ifndef $guard
+#define $guard
+
+#include <stdint.h>
+
+typedef struct {
+"""
+    for sig in design.signals {
+        let sn = sanitize_ident(sig.name)
+        hdr.push("    ${c_type_for_width(sig.width)} $sn; // width=${sig.width}\n")
+    }
+    hdr.push("    // Previous values for edge detection\n")
+    for sig in design.signals {
+        let sn = sanitize_ident(sig.name)
+        hdr.push("    ${c_type_for_width(sig.width)} __prev_$sn;\n")
+    }
+    hdr.push("} $cls;\n\n")
+    hdr.push("void ${cls}_init($cls* dut);\n")
+    hdr.push("void ${cls}_eval($cls* dut);\n")
+    hdr.push("\n#endif // $guard\n")
+
+    // Source file
+    let src = """
+// Generated by reddysim — C model implementation for module ${design.top_name}
+#include "$cls.h"
+#include <string.h>
+
+void ${cls}_init($cls* dut) {
+    memset(dut, 0, sizeof(*dut));
+}
+
+static void ${cls}_eval_comb($cls* dut) {
+    for (int __iter = 0; __iter < 16; __iter++) {
+        $cls __before = *dut;
+"""
+    for item in design.comb_order {
+        match item {
+            .Assign(idx) => {
+                let ca = design.assigns[idx]
+                let rhs_c = emit_expr_c(design, ca.rhs, "dut->")
+                src.push(emit_lvalue_assign_c(design, ca.lhs, rhs_c, "dut->", "        "))
+            },
+            .CombBlock(idx) => {
+                let cb = design.comb_blocks[idx]
+                src.push(emit_stmt_c(design, cb.body, "dut->", "dut->", "        "))
+            },
+        }
+    }
+    src.push("        if (memcmp(dut, &__before, sizeof(*dut)) == 0) break;\n")
+    src.push("    }\n}\n\n")
+
+    src.push("void ${cls}_eval($cls* dut) {\n")
+    src.push("    ${cls}_eval_comb(dut);\n")
+    if design.seq_blocks.len() > 0 {
+        src.push("    $cls __snap = *dut;\n")
+        src.push("    $cls __nba = *dut;\n")
+        src.push("    int __fired = 0;\n")
+        for blk in design.seq_blocks {
+            let cond_parts: Vec<str> = []
+            for si in blk.sens {
+                let sn = sanitize_ident(si.signal)
+                match si.edge {
+                    .Posedge => cond_parts.push("((!(__snap.__prev_$sn & 1)) && (__snap.$sn & 1))"),
+                    .Negedge => cond_parts.push("((__snap.__prev_$sn & 1) && (!(__snap.$sn & 1)))"),
+                    .Any => cond_parts.push("(__snap.__prev_$sn != __snap.$sn)"),
+                }
+            }
+            let cond = if cond_parts.len() == 0 { "0" } else { std.text.join(cond_parts, " || ") }
+            src.push("    if ($cond) {\n")
+            src.push("        __fired = 1;\n")
+            src.push(emit_stmt_c(design, blk.body, "__snap.", "__nba.", "        "))
+            src.push("    }\n")
+        }
+        src.push("    if (__fired) {\n")
+        for sig in design.signals {
+            let sn = sanitize_ident(sig.name)
+            src.push("        dut->$sn = __nba.$sn;\n")
+        }
+        src.push("        ${cls}_eval_comb(dut);\n")
+        src.push("    }\n")
+    }
+    for sig in design.signals {
+        let sn = sanitize_ident(sig.name)
+        src.push("    dut->__prev_$sn = dut->$sn;\n")
+    }
+    src.push("}\n")
+
+    // Standalone executable main harness
+    let clk = if clk_name != "" { sanitize_ident(clk_name) }
+        else if design.clocks.len() > 0 { sanitize_ident(design.clocks[0]) }
+        else { "" }
+    let rst = sanitize_ident(rst_name)
+    let has_rst = rst_name != "" && design.sig_id(rst_name) is .Some(_)
+
+    let main_c = """
+// Generated by reddysim — standalone native simulation harness
+#include "$cls.h"
+#include <stdio.h>
+
+int main(void) {
+    $cls dut;
+    ${cls}_init(&dut);
+"""
+    if has_rst {
+        main_c.push("    dut.$rst = 0;\n")
+    }
+    if clk != "" {
+        main_c.push("    for (unsigned long cyc = 0; cyc < ${cycles}UL; cyc++) {\n")
+        if has_rst {
+            main_c.push("        if (cyc == 2) dut.$rst = 1;\n")
+        }
+        main_c.push("        dut.$clk = 0; ${cls}_eval(&dut);\n")
+        main_c.push("        dut.$clk = 1; ${cls}_eval(&dut);\n")
+        main_c.push("        printf(\"cyc=%lu")
+        for sig in design.signals {
+            if !(sig.dir is .Internal) {
+                main_c.push(" ${sanitize_ident(sig.name)}=%llu")
+            }
+        }
+        main_c.push("\\n\", cyc")
+        for sig in design.signals {
+            if !(sig.dir is .Internal) {
+                main_c.push(", (unsigned long long)dut.${sanitize_ident(sig.name)}")
+            }
+        }
+        main_c.push(");\n    }\n")
+    } else {
+        main_c.push("    ${cls}_eval(&dut);\n")
+        main_c.push("    printf(\"combinational eval done\\n\");\n")
+    }
+    main_c.push("    return 0;\n}\n")
+
+    (move hdr, move src, move main_c)
+}
+
+/// Emits a pure-Blood standalone simulation module `V<top>.blood`.
+pub fn emit_blood(design: reddysim.elab.FlatDesign) -> str {
+    let cls = "V${sanitize_ident(design.top_name)}"
+    let out = "// Generated by reddysim — pure Blood simulation model for ${design.top_name}\n"
+    out.push("namespace verilog.$cls\n\n")
+    out.push("@derive(Copy, Eq, Show)\n")
+    out.push("pub struct $cls {\n")
+    for sig in design.signals {
+        let sn = sanitize_ident(sig.name)
+        out.push("    $sn: ${blood_type_for_width(sig.width)} = 0,\n")
+    }
+    for sig in design.signals {
+        let sn = sanitize_ident(sig.name)
+        out.push("    prev_$sn: ${blood_type_for_width(sig.width)} = 0,\n")
+    }
+    out.push("}\n\n")
+    out.push("pub fn $cls.new() -> $cls { $cls {} }\n\n")
+    out.push("priv fn eval_comb(mut dut: $cls) {\n")
+    for item in design.comb_order {
+        match item {
+            .Assign(idx) => {
+                let ca = design.assigns[idx]
+                let lhs_n = sanitize_ident(ca.lhs.name)
+                if design.sig_id(ca.lhs.name) is .Some(sid) {
+                    let sw = design.signals[sid].width
+                    let bt = blood_type_for_width(sw)
+                    let mask = reddysim.ast.mask_bits(~0u64, sw)
+                    let expr_b = emit_expr_blood(design, ca.rhs, "dut.")
+                    out.push("    dut.$lhs_n = (($expr_b) & ${mask}u64).to_$bt()\n")
+                }
+            },
+            .CombBlock(_) => {
+                out.push("    // always_comb block (use reddysim sim or emit-c for full stmt lowering)\n")
+            },
+        }
+    }
+    out.push("}\n\n")
+    out.push("pub fn $cls.eval(mut dut: $cls) {\n")
+    out.push("    eval_comb(mut dut)\n")
+    for sig in design.signals {
+        let sn = sanitize_ident(sig.name)
+        out.push("    dut.prev_$sn = dut.$sn\n")
+    }
+    out.push("}\n")
+    move out
+}
+
+priv fn emit_expr_blood(design: reddysim.elab.FlatDesign, id: u64, prefix: str) -> str {
+    match design.exprs[id] {
+        .Num(lit) => "${lit.value}u64",
+        .Ident(name) => "(${prefix}${sanitize_ident(name)}.to_u64())",
+        .BitSelect { name, idx } => "((${prefix}${sanitize_ident(name)}.to_u64() >> (${emit_expr_blood(design, idx, prefix)})) & 1u64)",
+        .PartSelect { name, hi, lo } => {
+            let bot = if hi >= lo { lo } else { hi }
+            let top = if hi >= lo { hi } else { lo }
+            let w = (top - bot) + 1
+            "((${prefix}${sanitize_ident(name)}.to_u64() >> ${bot}u64) & ${reddysim.ast.mask_bits(~0u64, w)}u64)"
+        },
+        .Unary { op, rhs } => {
+            let r = emit_expr_blood(design, rhs, prefix)
+            match op {
+                .Pos => r,
+                .Neg => "(0u64 - ($r))",
+                .BitNot => "(~($r))",
+                .LogNot => "(if ($r) == 0u64 { 1u64 } else { 0u64 })",
+                _ => r,
+            }
+        },
+        .Binary { op, lhs, rhs } => {
+            let a = emit_expr_blood(design, lhs, prefix)
+            let b = emit_expr_blood(design, rhs, prefix)
+            match op {
+                .Add => "(($a) + ($b))",
+                .Sub => "(($a) - ($b))",
+                .Mul => "(($a) * ($b))",
+                .BitAnd => "(($a) & ($b))",
+                .BitOr => "(($a) | ($b))",
+                .BitXor => "(($a) ^ ($b))",
+                .Shl | .Ashl => "(($a) << ($b))",
+                .Shr | .Ashr => "(($a) >> ($b))",
+                .Eq => "(if ($a) == ($b) { 1u64 } else { 0u64 })",
+                .Neq => "(if ($a) != ($b) { 1u64 } else { 0u64 })",
+                .Lt => "(if ($a) < ($b) { 1u64 } else { 0u64 })",
+                .Le => "(if ($a) <= ($b) { 1u64 } else { 0u64 })",
+                .Gt => "(if ($a) > ($b) { 1u64 } else { 0u64 })",
+                .Ge => "(if ($a) >= ($b) { 1u64 } else { 0u64 })",
+                _ => "(($a) + ($b))",
+            }
+        },
+        .Ternary { cond, then_e, else_e } => {
+            "(if (${emit_expr_blood(design, cond, prefix)}) != 0u64 { ${emit_expr_blood(design, then_e, prefix)} } else { ${emit_expr_blood(design, else_e, prefix)} })"
+        },
+        _ => "0u64",
+    }
+}

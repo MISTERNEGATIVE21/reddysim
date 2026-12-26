@@ -1,0 +1,313 @@
+namespace reddysim.vcd
+
+@derive(Copy, Eq, Show)
+pub enum Radix {
+    Hex,
+    Dec,
+    Bin,
+    Signed,
+}
+
+pub fn Radix.next(r: Radix) -> Radix {
+    match r {
+        .Hex => .Dec,
+        .Dec => .Bin,
+        .Bin => .Signed,
+        .Signed => .Hex,
+    }
+}
+
+pub fn Radix.label(r: Radix) -> str {
+    match r {
+        .Hex => "hex",
+        .Dec => "dec",
+        .Bin => "bin",
+        .Signed => "sgn",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaveVal {
+    val: u64,
+    is_x: bool,
+    is_z: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WaveChange {
+    time: u64,
+    val: WaveVal,
+}
+
+@derive(Eq, Show)
+pub struct WaveSignal {
+    id: str,
+    name: str,
+    width: u64,
+    kind: str,
+    changes: Vec<WaveChange>,
+    radix: Radix,
+}
+
+@derive(Eq, Show)
+pub struct WaveData {
+    title: str,
+    timescale: str,
+    signals: Vec<WaveSignal>,
+    start_time: u64,
+    end_time: u64,
+}
+
+pub fn WaveSignal.value_at(sig: WaveSignal, t: u64) -> Option<WaveVal> {
+    if sig.changes.len() == 0 {
+        return .None
+    }
+    if t < sig.changes[0].time {
+        return .None
+    }
+    // Binary search last index with changes[i].time <= t
+    let lo: u64 = 0
+    let hi: u64 = sig.changes.len()
+    while lo + 1 < hi {
+        let mid = lo + ((hi - lo) / 2)
+        if sig.changes[mid].time <= t { lo = mid } else { hi = mid }
+    }
+    .Some(sig.changes[lo].val)
+}
+
+pub fn WaveSignal.next_edge(sig: WaveSignal, t: u64) -> Option<u64> {
+    for c in sig.changes {
+        if c.time > t { return .Some(c.time) }
+    }
+    .None
+}
+
+pub fn WaveSignal.prev_edge(sig: WaveSignal, t: u64) -> Option<u64> {
+    let i = sig.changes.len()
+    while i > 0 {
+        i -= 1
+        if sig.changes[i].time < t {
+            return .Some(sig.changes[i].time)
+        }
+    }
+    .None
+}
+
+pub fn format_val(v: WaveVal, width: u64, radix: Radix) -> str {
+    if v.is_x { return "X" }
+    if v.is_z { return "Z" }
+    if width == 1 {
+        return if (v.val & 1u64) == 1 { "1" } else { "0" }
+    }
+    match radix {
+        .Hex => fmt_hex(v.val, width),
+        .Dec => {
+            let s = ""
+            std.text.push_u64(mut s, v.val)
+            move s
+        },
+        .Bin => fmt_bin(v.val, width),
+        .Signed => {
+            let sv = sign_extend(v.val, width)
+            let s = ""
+            std.text.push_i64(mut s, sv)
+            move s
+        },
+    }
+}
+
+priv fn sign_extend(val: u64, width: u64) -> i64 {
+    if width == 0 || width >= 64 { return val.to_i64() }
+    let shift = 64u64 - width
+    ((val << shift).to_i64()) >> shift.to_i64()
+}
+
+priv fn fmt_hex(val: u64, width: u64) -> str {
+    let digits = (width + 3) / 4
+    if digits == 0 { return "0x0" }
+    if digits > 16 { digits = 16 }
+    let hex = "0123456789ABCDEF"
+    let s = "0x"
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let nib = (val >> (i * 4)) & 0xFu64
+        s.push(hex[nib..(nib + 1)])
+    }
+    move s
+}
+
+priv fn fmt_bin(val: u64, width: u64) -> str {
+    let w = if width > 16 { 16 } else { width }
+    let s = "0b"
+    let i = w
+    while i > 0 {
+        i -= 1
+        let bit = (val >> i) & 1u64
+        s.push(if bit == 1 { "1" } else { "0" })
+    }
+    move s
+}
+
+priv fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8 || line.byte(i) == 13u8) {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) != 32u8 && line.byte(i) != 9u8 && line.byte(i) != 13u8 {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    move out
+}
+
+priv fn parse_bin_val(bits: str) -> WaveVal {
+    let v: u64 = 0
+    let is_x = false
+    let is_z = false
+    for i in 0..bits.len() {
+        let b = bits.byte(i)
+        if b == 49u8 { v = (v << 1) | 1u64 }          // '1'
+        else if b == 48u8 { v = v << 1 }              // '0'
+        else if b == 120u8 || b == 88u8 { is_x = true; v = v << 1 } // 'x'/'X'
+        else if b == 122u8 || b == 90u8 { is_z = true; v = v << 1 } // 'z'/'Z'
+    }
+    WaveVal { val: v, is_x, is_z }
+}
+
+priv fn record_change(mut sig: WaveSignal, time: u64, val: WaveVal) {
+    let n = sig.changes.len()
+    if n > 0 && sig.changes[n - 1].time == time {
+        sig.changes[n - 1] = WaveChange { time, val }
+    } else if n > 0 && sig.changes[n - 1].val == val {
+        // Skip redundant unchanged value
+        return
+    } else {
+        sig.changes.push(WaveChange { time, val })
+    }
+}
+
+/// Parses an IEEE 1364 VCD waveform file into `WaveData`.
+pub fn parse_vcd(text: str, move title: str) -> WaveData {
+    let timescale = "1ns"
+    let scopes: Vec<str> = []
+    let signals: Vec<WaveSignal> = []
+    let id_to_idxs: Map<str, Vec<u64>> = Map.new()
+    let in_header = true
+    let expect_timescale = false
+    let cur_time: u64 = 0
+    let start_time: u64 = 0
+    let end_time: u64 = 0
+    let saw_time = false
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line == "" { continue }
+
+        if in_header {
+            let toks = split_ws(line)
+            if toks.len() == 0 { continue }
+            if expect_timescale {
+                timescale = toks[0].clone()
+                expect_timescale = false
+                continue
+            }
+            let kw = toks[0]
+            if kw == "$$timescale" {
+                if toks.len() >= 2 && toks[1] != "$$end" {
+                    timescale = toks[1].clone()
+                } else {
+                    expect_timescale = true
+                }
+            } else if kw == "$$scope" && toks.len() >= 3 {
+                scopes.push(toks[2].clone())
+            } else if kw == "$$upscope" {
+                if scopes.len() > 0 {
+                    let _ = scopes.pop() catch { NotFound { .. } => "root" }
+                }
+            } else if kw == "$$var" && toks.len() >= 5 {
+                let kind = toks[1].clone()
+                let width = std.num.parse_u64(toks[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 1 }
+                let id = toks[3].clone()
+                let ref_name = toks[4].clone()
+                let full_name = if scopes.len() > 1 {
+                    let s = ""
+                    for si in 1..scopes.len() {
+                        s.push(scopes[si])
+                        s.push(".")
+                    }
+                    s.push(ref_name)
+                    move s
+                } else {
+                    ref_name
+                }
+                let sig_idx = signals.len()
+                let radix: Radix = if width == 1 { .Bin } else { .Hex }
+                signals.push(WaveSignal {
+                    id: id.clone(),
+                    name: full_name,
+                    width,
+                    kind,
+                    changes: [],
+                    radix,
+                })
+                let list = id_to_idxs.lookup(id) ?? []
+                list.push(sig_idx)
+                id_to_idxs.insert(id, move list)
+            } else if kw == "$$enddefinitions" {
+                in_header = false
+            }
+            continue
+        }
+
+        // Value change section
+        let b0 = line.byte(0)
+        if b0 == 35u8 { // '#' timestamp
+            let ts_str = line[1..line.len()].trim()
+            cur_time = std.num.parse_u64(ts_str) catch { std.Malformed { .. } | std.Overflow { .. } => cur_time }
+            if !saw_time {
+                start_time = cur_time
+                saw_time = true
+            }
+            if cur_time > end_time { end_time = cur_time }
+        } else if b0 == 98u8 || b0 == 66u8 { // 'b' / 'B' vector
+            let toks = split_ws(line)
+            if toks.len() >= 2 {
+                let bits = toks[0][1..toks[0].len()].clone()
+                let id = toks[1]
+                let wv = parse_bin_val(bits)
+                if id_to_idxs.get_view(id) is .Some(idxs) {
+                    for sidx in idxs {
+                        record_change(mut signals[sidx], cur_time, wv)
+                    }
+                }
+            }
+        } else if b0 == 48u8 || b0 == 49u8 || b0 == 120u8 || b0 == 88u8 || b0 == 122u8 || b0 == 90u8 {
+            // Scalar: 0id / 1id / xid / zid
+            if line.len() >= 2 {
+                let id = line[1..line.len()].trim()
+                let wv = if b0 == 49u8 { WaveVal { val: 1, is_x: false, is_z: false } }
+                    else if b0 == 48u8 { WaveVal { val: 0, is_x: false, is_z: false } }
+                    else if b0 == 120u8 || b0 == 88u8 { WaveVal { val: 0, is_x: true, is_z: false } }
+                    else { WaveVal { val: 0, is_x: false, is_z: true } }
+                if id_to_idxs.get_view(id) is .Some(idxs) {
+                    for sidx in idxs {
+                        record_change(mut signals[sidx], cur_time, wv)
+                    }
+                }
+            }
+        }
+    }
+
+    if end_time <= start_time {
+        end_time = start_time + 10
+    }
+    WaveData { title, timescale, signals, start_time, end_time }
+}

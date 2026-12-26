@@ -1,0 +1,330 @@
+namespace reddysim
+
+test "lexer parses sized literals, operators, and comments" {
+    let src = """
+    // line comment
+    /* block
+       comment */
+    module m; assign x = 8'hA5 + 4'b10_10 + 12'd42; endmodule
+    """
+    let (toks, diags) = reddysim.lexer.tokenize(src)
+    assert diags.len() == 0
+    assert reddysim.ast.parse_verilog_num("8'hA5").value == 165
+    assert reddysim.ast.parse_verilog_num("4'b10_10").value == 10
+    assert reddysim.ast.parse_verilog_num("12'd42").value == 42
+    assert reddysim.ast.parse_verilog_num("8'o77").value == 63
+    assert toks.len() > 5
+}
+
+test "combinational loop is detected by elaborator" {
+    let src = """
+    module bad_loop (input wire a, output wire x, output wire y);
+        assign x = y & a;
+        assign y = ~x;
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    assert d.has_errors()
+    let found = false
+    for diag in d.diags {
+        if diag.msg.contains("combinational loop") { found = true }
+    }
+    assert found
+}
+
+test "undeclared signal is reported by elaborator" {
+    let src = """
+    module bad_sig (input wire a, output wire b);
+        assign b = a & missing_wire;
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    assert d.has_errors()
+    let found = false
+    for diag in d.diags {
+        if diag.msg.contains("undeclared signal 'missing_wire'") { found = true }
+    }
+    assert found
+}
+
+test "8-bit counter resets, counts, wraps, and emits valid VCD" {
+    let src = """
+    module counter (
+        input  wire       clk,
+        input  wire       rst_n,
+        input  wire       en,
+        output reg  [7:0] count,
+        output wire       wrap
+    );
+        assign wrap = (count == 8'hFF) & en;
+        always_ff @(posedge clk or negedge rst_n) begin
+            if (!rst_n) count <= 8'd0;
+            else if (en) count <= count + 8'd1;
+        end
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    assert !d.has_errors()
+    let st = reddysim.sim.SimState.new(d, true)
+    st.set(d, "rst_n", 0)
+    st.set(d, "en", 1)
+    st.tick(d, "clk")
+    assert st.get(d, "count") == 0
+    st.set(d, "rst_n", 1)
+    for _ in 0..255 { st.tick(d, "clk") }
+    assert st.get(d, "count") == 255
+    assert st.get(d, "wrap") == 1
+    st.tick(d, "clk")
+    assert st.get(d, "count") == 0
+    assert st.vcd_buf.contains("$$scope module counter $$end")
+    assert st.vcd_buf.contains("$$enddefinitions $$end")
+}
+
+test "hierarchical 4-bit ripple adder is exhaustively accurate (16x16x2)" {
+    let src = """
+    module full_adder (
+        input  wire a, input wire b, input wire cin,
+        output wire sum, output wire cout
+    );
+        assign sum  = a ^ b ^ cin;
+        assign cout = (a & b) | (b & cin) | (a & cin);
+    endmodule
+    module ripple_adder4 (
+        input  wire [3:0] a, input wire [3:0] b, input wire cin,
+        output wire [3:0] sum, output wire cout
+    );
+        wire c1, c2, c3;
+        full_adder fa0 (.a(a[0]), .b(b[0]), .cin(cin), .sum(sum[0]), .cout(c1));
+        full_adder fa1 (.a(a[1]), .b(b[1]), .cin(c1),  .sum(sum[1]), .cout(c2));
+        full_adder fa2 (.a(a[2]), .b(b[2]), .cin(c2),  .sum(sum[2]), .cout(c3));
+        full_adder fa3 (.a(a[3]), .b(b[3]), .cin(c3),  .sum(sum[3]), .cout(cout));
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    assert !d.has_errors()
+    assert d.top_name == "ripple_adder4"
+    let st = reddysim.sim.SimState.new(d, false)
+    for a in 0..16u64 {
+        for b in 0..16u64 {
+            for cin in 0..2u64 {
+                st.set(d, "a", a)
+                st.set(d, "b", b)
+                st.set(d, "cin", cin)
+                st.eval(d)
+                let got = st.get(d, "sum") | (st.get(d, "cout") << 4)
+                assert got == (a + b + cin)
+            }
+        }
+    }
+}
+
+test "Moore 1011 FSM detects overlapping sequences via stimulus script" {
+    let src = """
+    module moore1011 (input wire clk, input wire rst_n, input wire din, output wire det);
+        localparam S0 = 3'd0; localparam S1 = 3'd1; localparam S2 = 3'd2;
+        localparam S3 = 3'd3; localparam S4 = 3'd4;
+        reg [2:0] state;
+        assign det = (state == S4);
+        always @(posedge clk or negedge rst_n) begin
+            if (!rst_n) state <= S0;
+            else begin
+                case (state)
+                    S0: state <= din ? S1 : S0;
+                    S1: state <= din ? S1 : S2;
+                    S2: state <= din ? S3 : S0;
+                    S3: state <= din ? S4 : S2;
+                    S4: state <= din ? S1 : S2;
+                    default: state <= S0;
+                endcase
+            end
+        end
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    assert !d.has_errors()
+    let st = reddysim.sim.SimState.new(d, false)
+    let stim = """
+    set rst_n = 0
+    set din = 0
+    tick 2
+    check det == 0
+    set rst_n = 1
+    set din = 1
+    tick 1
+    set din = 0
+    tick 1
+    set din = 1
+    tick 1
+    set din = 1
+    tick 1
+    check det == 1
+    set din = 0
+    tick 1
+    set din = 1
+    tick 1
+    set din = 1
+    tick 1
+    check det == 1
+    """
+    let (pass, fail_c, _) = reddysim.sim.run_stimulus(mut st, d, stim, "clk")
+    assert pass == 3
+    assert fail_c == 0
+}
+
+test "SPI shift register shifts MSB-first via concat" {
+    let src = """
+    module spi_shift (
+        input wire clk, input wire rst_n, input wire load, input wire shift_en,
+        input wire [7:0] tx_data, input wire miso,
+        output wire mosi, output reg [7:0] rx_reg
+    );
+        assign mosi = rx_reg[7];
+        always_ff @(posedge clk or negedge rst_n) begin
+            if (!rst_n) rx_reg <= 8'h00;
+            else if (load) rx_reg <= tx_data;
+            else if (shift_en) rx_reg <= {rx_reg[6:0], miso};
+        end
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    assert !d.has_errors()
+    let st = reddysim.sim.SimState.new(d, false)
+    st.set(d, "rst_n", 0)
+    st.tick(d, "clk")
+    st.set(d, "rst_n", 1)
+    st.set(d, "load", 1)
+    st.set(d, "tx_data", 0xA5)
+    st.tick(d, "clk")
+    assert st.get(d, "rx_reg") == 0xA5
+    assert st.get(d, "mosi") == 1
+    st.set(d, "load", 0)
+    st.set(d, "shift_en", 1)
+    st.set(d, "miso", 1)
+    st.tick(d, "clk")
+    assert st.get(d, "rx_reg") == 0x4B
+}
+
+test "C and Blood codegen emit valid models" {
+    let src = """
+    module inv (input wire a, output wire y);
+        assign y = ~a;
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    let (hdr, csrc, main_c) = reddysim.codegen.emit_c(d, 4, "", "")
+    assert hdr.contains("typedef struct")
+    assert csrc.contains("void Vinv_eval(Vinv* dut)")
+    assert main_c.contains("int main(void)")
+    let blood_code = reddysim.codegen.emit_blood(d)
+    assert blood_code.contains("pub struct Vinv")
+    assert blood_code.contains("pub fn Vinv.eval")
+}
+
+test "VCD parser decodes scopes, scalars, buses, X/Z, and edge jumps" {
+    let sample = """
+    $$timescale 1ns $$end
+    $$scope module top $$end
+    $$var wire 1 ! clk $$end
+    $$var reg 8 " data [7:0] $$end
+    $$scope module sub $$end
+    $$var wire 1 # flag $$end
+    $$upscope $$end
+    $$upscope $$end
+    $$enddefinitions $$end
+    #0
+    0!
+    b00001010 "
+    x#
+    #5
+    1!
+    b11111111 "
+    1#
+    #10
+    0!
+    """
+    let w = reddysim.vcd.parse_vcd(sample, "test.vcd")
+    assert w.timescale == "1ns"
+    assert w.signals.len() == 3
+    assert w.signals[0].name == "clk"
+    assert w.signals[1].name == "data"
+    assert w.signals[2].name == "sub.flag"
+    assert w.end_time == 10
+    let Some(v0) = w.signals[1].value_at(0) else { assert false; return }
+    assert reddysim.vcd.format_val(v0, 8, .Hex) == "0x0A"
+    assert reddysim.vcd.format_val(v0, 8, .Dec) == "10"
+    let Some(v5) = w.signals[1].value_at(5) else { assert false; return }
+    assert reddysim.vcd.format_val(v5, 8, .Hex) == "0xFF"
+    assert reddysim.vcd.format_val(v5, 8, .Signed) == "-1"
+    let Some(vx) = w.signals[2].value_at(0) else { assert false; return }
+    assert vx.is_x
+    assert reddysim.vcd.format_val(vx, 1, .Bin) == "X"
+    let Some(ne) = w.signals[0].next_edge(0) else { assert false; return }
+    assert ne == 5
+    let Some(pe) = w.signals[0].prev_edge(10) else { assert false; return }
+    assert pe == 5
+}
+
+test "wave viewer renders Surfer-style frame and handles navigation keys" {
+    let src = """
+    module counter (
+        input wire clk, input wire rst_n, input wire en,
+        output reg [7:0] count, output wire wrap
+    );
+        assign wrap = (count == 8'hFF) & en;
+        always_ff @(posedge clk or negedge rst_n) begin
+            if (!rst_n) count <= 8'd0;
+            else if (en) count <= count + 8'd1;
+        end
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    let sim = reddysim.sim.SimState.new(d, true)
+    sim.set(d, "rst_n", 0)
+    sim.set(d, "en", 1)
+    sim.tick(d, "clk")
+    sim.set(d, "rst_n", 1)
+    for _ in 0..8 { sim.tick(d, "clk") }
+
+    let w = reddysim.vcd.parse_vcd(sim.vcd_buf, "counter")
+    let st = reddysim.wave.ViewerState.new(w, 100, 16, false)
+    st.handle_key(mut w, "j")
+    assert st.selected == 1
+    st.handle_key(mut w, "n")
+    st.handle_key(mut w, "m")
+    assert st.has_marker
+    st.handle_key(mut w, "n")
+    st.handle_key(mut w, "r")
+    let frame = reddysim.wave.render(st, w)
+    assert frame.contains("REDDY SIM wave")
+    assert frame.contains("Δt=")
+    assert frame.contains("count")
+    assert frame.contains("▸")
+    st.handle_key(mut w, "q")
+    assert st.quit
+}
+
+test "interactive launcher TUI renders file list and filters cleanly" {
+    let files: Vec<reddysim.tui.FileEntry> = [
+        reddysim.tui.FileEntry { path: "examples/counter.v", label: "examples/counter.v", kind: .Verilog },
+        reddysim.tui.FileEntry { path: "out.vcd", label: "out.vcd", kind: .Vcd },
+        reddysim.tui.FileEntry { path: "examples/fsm.stim", label: "examples/fsm.stim", kind: .Stim },
+    ]
+    let st = reddysim.tui.LauncherState.new(move files, 100, 20, false)
+    assert st.visible.len() == 3
+    let frame = reddysim.tui.render(st)
+    assert frame.contains("REDDY SIM")
+    assert frame.contains("examples/counter.v")
+    assert frame.contains("out.vcd")
+    st.filter = .Vcd
+    st.rebuild_visible()
+    assert st.visible.len() == 1
+    assert st.all_files[st.visible[0]].label == "out.vcd"
+}
