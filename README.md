@@ -12,6 +12,11 @@
 
 ## Features
 
+- **Native Desktop GUI (`reddysim-gui`, Qt 6 Quick)** — modern GPU-accelerated desktop app that drives the Blood `reddysim` engine directly and follows your live Omarchy theme:
+  - File Explorer sidebar with live search & `ALL` / `RTL` / `VCD` / `STIM` filter pills
+  - High-DPI interactive **Waveform Canvas** (wheel zoom at pointer, click-drag pan, click cursor, `Shift+Click` / right-click marker with live **`Δt`**, per-signal radix toggle, edge jumping, 440+ signal VCD scrolling)
+  - Integrated **Source Editor** (`Ctrl+S` atomic save, `Save & Wave`) and **Console** output tab
+  - One-click toolbar actions: **▶ Wave**, **⚡ Run TB**, **✓ Lint**, **Info**, **Emit C**, **Emit Blood**
 - **Interactive launcher TUI (`reddysim` / `reddysim tui`)** — browse `.v`, `.sv`, `.vcd`, and `.stim` files, filter by type, run lint/info/sim/codegen with a single key, and jump straight into waveforms.
 - **Built-in Surfer-style waveform viewer (`reddysim wave`)** — zero-dependency terminal viewer using Blood's native `std.sys.Tty`.
   - Connected 1-bit digital traces (`▔`, `▁`, `╱`, `╲`, `┼`, `╳` for `X`/`Z`)
@@ -41,9 +46,22 @@ cd reddysim
 blood test
 blood build reddysim.main -o ./reddysim
 
-# Launch the interactive TUI
-./reddysim
+# Build & launch the native Qt 6 Quick desktop GUI
+cd gui
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+./build/reddysim-gui
+
+# Or open any Verilog / VCD file directly in the GUI
+./build/reddysim-gui ../examples/fsm_moore1011.v
+./build/reddysim-gui path/to/tb_spi_master.vcd
+
+# Or run the terminal TUI from the project root
+cd .. && ./reddysim
 ```
+
+<div align="center">
+<img src="assets/reddysim-gui.png" alt="REDDY SIM native Qt 6 Quick GUI rendering a 440-signal SPI master VCD" width="100%">
+</div>
 
 ---
 

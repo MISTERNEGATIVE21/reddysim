@@ -1,0 +1,7 @@
+<RCC>
+    <qresource prefix="/">
+        <file>Main.qml</file>
+        <file>WaveCanvas.qml</file>
+        <file alias="reddysim.svg">../../assets/reddysim.svg</file>
+    </qresource>
+</RCC>
