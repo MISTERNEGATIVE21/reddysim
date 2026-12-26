@@ -19,8 +19,9 @@ ApplicationWindow {
     Material.foreground: backend.fgColor
 
     // Keyboard shortcuts (disabled when typing in search/source editor)
-    property bool typingFocused: searchField.activeFocus || sourceArea.activeFocus
+    property bool typingFocused: searchField.activeFocus || sigSearchField.activeFocus || sourceArea.activeFocus
 
+    Shortcut { sequence: "Ctrl+F"; onActivated: { if (backend.activeTab === 0) sigSearchField.forceActiveFocus(); else searchField.forceActiveFocus() } }
     Shortcut { sequence: "Ctrl+S"; onActivated: backend.saveSource() }
     Shortcut { sequence: "Ctrl+R"; onActivated: backend.runWaveAction() }
     Shortcut { sequence: "Ctrl+L"; onActivated: backend.runLint() }
@@ -437,6 +438,29 @@ ApplicationWindow {
                                 anchors.fill: parent
                                 spacing: 0
 
+                                // Signal filter bar (super handy for 440+ signal VCDs)
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 34
+                                    color: backend.panelColor
+                                    Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: backend.borderColor }
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 8
+                                        anchors.rightMargin: 8
+                                        spacing: 6
+                                        TextField {
+                                            id: sigSearchField
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 28
+                                            placeholderText: "Filter " + backend.totalSignalCount + " signals (Ctrl+F)..."
+                                            text: backend.signalFilter
+                                            onTextChanged: backend.signalFilter = text
+                                            font.pixelSize: 11
+                                        }
+                                    }
+                                }
+
                                 // Header aligned with WaveCanvas rulerHeight (28px)
                                 Rectangle {
                                     Layout.fillWidth: true
@@ -544,6 +568,7 @@ ApplicationWindow {
                             id: waveCanvasItem
                             Layout.fillWidth: true
                             Layout.fillHeight: true
+                            topOffset: 34
                             scrollY: Math.max(0, Math.round(sigList.contentY))
                         }
                     }

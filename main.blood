@@ -129,6 +129,35 @@ priv fn load_design(opts: Opts) -> reddysim.elab.FlatDesign needs { std.sys.Fs }
     reddysim.elab.elaborate(move ast, opts.top, move all_diags)
 }
 
+priv fn load_mem_tasks(mut st: reddysim.sim.SimState, design: reddysim.elab.FlatDesign, id: u64, base_dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    match design.stmts[id] {
+        .Block(items) => {
+            for it in items { load_mem_tasks(mut st, design, it, base_dir) }
+        },
+        .SysTask { name, args, .. } => {
+            if (name == "$$readmemh" || name == "$$readmemb") && args.len() >= 2 {
+                let is_hex = name == "$$readmemh"
+                if design.exprs[args[0]] is .StringLit(fname) && design.exprs[args[1]] is .Ident(mname) {
+                    let full = if (std.sys.Fs.exists(fname) catch { std.sys.IoError { .. } => false }) {
+                        fname.clone()
+                    } else {
+                        std.path.join(base_dir, fname)
+                    }
+                    st.load_mem_file(design, mname, full, is_hex) catch {
+                        std.sys.IoError { path, .. } => {
+                            std.sys.Stdio.eprintln("reddysim: warning: cannot load memory file $path")
+                        },
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("reddysim: warning: invalid UTF-8 in memory file $full")
+                        },
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
 priv fn print_diags(design: reddysim.elab.FlatDesign) needs { std.sys.Stdio } {
     for d in design.diags {
         std.sys.Stdio.eprintln(reddysim.ast.format_diag(d))
@@ -261,16 +290,24 @@ pub fn main() -> u8 needs { std.sys.Host } {
 
     if opts.cmd == "run" {
         let st = reddysim.sim.SimState.new(design, opts.vcd != "" || opts.show_wave)
+        // Pre-load any `$readmemh("file", mem)` / `$readmemb("file", mem)` referenced in `initial` blocks
+        let base_dir = if opts.files.len() > 0 {
+            std.path.parent(opts.files[0]) catch { NotFound { .. } => "." }
+        } else { "." }
+        for blk in design.initial_blocks {
+            load_mem_tasks(mut st, design, blk.body, base_dir)
+        }
         st.run_initial(design)
         let out_text = st.stdout_log.clone()
         let total_asserts = st.asserts_pass + st.asserts_fail
         if total_asserts > 0 {
             out_text.push("assertions: ${st.asserts_pass} passed, ${st.asserts_fail} failed\n")
         }
-        if opts.vcd != "" {
-            try { std.sys.write_text(opts.vcd, st.vcd_buf)? }
+        let vcd_target = if opts.vcd != "" { opts.vcd.clone() } else { st.dump_file.clone() }
+        if vcd_target != "" && st.vcd_buf != "" {
+            try { std.sys.write_text(vcd_target, st.vcd_buf)? }
             catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: VCD write failed: $path"); return 1 } }
-            out_text.push("VCD written: ${opts.vcd}\n")
+            out_text.push("VCD written: $vcd_target\n")
         }
         try { std.sys.Stdio.write_out(out_text)? } catch { std.sys.IoError { .. } => { return 1 } }
         return if st.asserts_fail > 0 { 1 } else { st.exit_code }

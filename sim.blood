@@ -23,6 +23,7 @@ pub struct SimState {
     asserts_fail: u64,
     finished: bool,
     exit_code: u8,
+    dump_file: str = "",
 }
 
 pub fn SimState.new(design: reddysim.elab.FlatDesign, enable_vcd: bool) -> SimState {
@@ -267,6 +268,7 @@ priv fn eval_expr(design: reddysim.elab.FlatDesign, s: SimState, vals: [u64], id
             else if (name == "$$signed" || name == "$$unsigned") && args.len() >= 1 { eval_expr(design, s, vals, args[0]) }
             else { 0 }
         },
+        .FuncCall { name, args } => eval_func_call(design, s, vals, name, args),
         .Unary { op, rhs } => {
             let v = eval_expr(design, s, vals, rhs)
             let w = expr_width(design, rhs)
@@ -307,8 +309,8 @@ priv fn eval_expr(design: reddysim.elab.FlatDesign, s: SimState, vals: [u64], id
                     if b >= 64 { if sa < 0 { ~0u64 } else { 0 } }
                     else { (sa >> b.to_i64()).to_u64() }
                 },
-                .Eq => if a == b { 1 } else { 0 },
-                .Neq => if a != b { 1 } else { 0 },
+                .Eq | .CaseEq => if a == b { 1 } else { 0 },
+                .Neq | .CaseNeq => if a != b { 1 } else { 0 },
                 .Lt => if a < b { 1 } else { 0 },
                 .Le => if a <= b { 1 } else { 0 },
                 .Gt => if a > b { 1 } else { 0 },
@@ -343,6 +345,148 @@ priv fn eval_expr(design: reddysim.elab.FlatDesign, s: SimState, vals: [u64], id
     }
 }
 
+priv fn eval_func_call(
+    design: reddysim.elab.FlatDesign,
+    s: SimState,
+    vals: [u64],
+    fname: str,
+    args: [u64],
+) -> u64 {
+    let found_opt: Option<reddysim.ast.FuncDef> = .None
+    for fd in design.funcs {
+        if fd.name == fname { found_opt = .Some(fd.clone()); break }
+    }
+    let Some(fd) = found_opt else { return 0 }
+    let locals: Map<str, u64> = Map.new()
+    for i in 0..fd.params.len() {
+        let av = if i < args.len() { eval_expr(design, s, vals, args[i]) } else { 0 }
+        locals.insert(fd.params[i].0.clone(), reddysim.ast.mask_bits(av, fd.params[i].1))
+    }
+    locals.insert(fd.name.clone(), 0)
+    let (ret_val, _) = exec_func_stmt(design, s, vals, fd.body, mut locals, fd.name)
+    reddysim.ast.mask_bits(ret_val, fd.ret_width)
+}
+
+priv fn eval_func_expr(
+    design: reddysim.elab.FlatDesign,
+    s: SimState,
+    vals: [u64],
+    id: u64,
+    locals: Map<str, u64>,
+) -> u64 {
+    match design.exprs[id] {
+        .Num(lit) => lit.value,
+        .Ident(name) => {
+            if locals.lookup(name) is .Some(lv) { lv }
+            else if design.sig_id(name) is .Some(sid) { vals[sid] }
+            else { 0 }
+        },
+        .BitSelect { name, idx } => {
+            let b = eval_func_expr(design, s, vals, idx, locals)
+            let v = if locals.lookup(name) is .Some(lv) { lv }
+                else if design.sig_id(name) is .Some(sid) { vals[sid] }
+                else { 0 }
+            if b >= 64 { 0 } else { (v >> b) & 1u64 }
+        },
+        .PartSelect { name, hi, lo } => {
+            let v = if locals.lookup(name) is .Some(lv) { lv }
+                else if design.sig_id(name) is .Some(sid) { vals[sid] }
+                else { 0 }
+            let top = if hi >= lo { hi } else { lo }
+            let bot = if hi >= lo { lo } else { hi }
+            reddysim.ast.mask_bits(v >> bot, (top - bot) + 1)
+        },
+        .Unary { op, rhs } => {
+            let r = eval_func_expr(design, s, vals, rhs, locals)
+            match op {
+                .Pos => r, .Neg => 0u64 - r, .BitNot => ~r,
+                .LogNot => if r == 0 { 1 } else { 0 },
+                .RedXor => parity(r),
+                _ => r,
+            }
+        },
+        .Binary { op, lhs, rhs } => {
+            let a = eval_func_expr(design, s, vals, lhs, locals)
+            let b = eval_func_expr(design, s, vals, rhs, locals)
+            match op {
+                .Add => a + b, .Sub => a - b, .Mul => a * b,
+                .Div => if b == 0 { 0 } else { a / b },
+                .Mod => if b == 0 { 0 } else { a % b },
+                .Pow => pow_u64(a, b),
+                .BitAnd => a & b, .BitOr => a | b, .BitXor => a ^ b, .BitXnor => ~(a ^ b),
+                .LogAnd => if a != 0 && b != 0 { 1 } else { 0 },
+                .LogOr => if a != 0 || b != 0 { 1 } else { 0 },
+                .Shl | .Ashl => if b >= 64 { 0 } else { a << b },
+                .Shr | .Ashr => if b >= 64 { 0 } else { a >> b },
+                .Eq | .CaseEq => if a == b { 1 } else { 0 },
+                .Neq | .CaseNeq => if a != b { 1 } else { 0 },
+                .Lt => if a < b { 1 } else { 0 },
+                .Le => if a <= b { 1 } else { 0 },
+                .Gt => if a > b { 1 } else { 0 },
+                .Ge => if a >= b { 1 } else { 0 },
+            }
+        },
+        .Ternary { cond, then_e, else_e } => {
+            if eval_func_expr(design, s, vals, cond, locals) != 0 {
+                eval_func_expr(design, s, vals, then_e, locals)
+            } else { eval_func_expr(design, s, vals, else_e, locals) }
+        },
+        .SysCall { name, args } => {
+            if name == "$$clog2" && args.len() >= 1 { clog2_u64(eval_func_expr(design, s, vals, args[0], locals)) }
+            else { 0 }
+        },
+        .FuncCall { name, args } => eval_func_call(design, s, vals, name, args),
+        _ => eval_expr(design, s, vals, id),
+    }
+}
+
+priv fn exec_func_stmt(
+    design: reddysim.elab.FlatDesign,
+    s: SimState,
+    vals: [u64],
+    id: u64,
+    mut locals: Map<str, u64>,
+    fn_name: str,
+) -> (u64, bool) {
+    match design.stmts[id] {
+        .Empty => (locals.lookup(fn_name) ?? 0, false),
+        .Block(items) => {
+            for it in items {
+                let (rv, did_ret) = exec_func_stmt(design, s, vals, it, mut locals, fn_name)
+                if did_ret { return (rv, true) }
+            }
+            (locals.lookup(fn_name) ?? 0, false)
+        },
+        .Assign { lhs, rhs, .. } => {
+            let v = eval_func_expr(design, s, vals, rhs, locals)
+            locals.insert(lhs.name.clone(), v)
+            (locals.lookup(fn_name) ?? 0, false)
+        },
+        .If { cond, then_s, else_s, has_else, .. } => {
+            if eval_func_expr(design, s, vals, cond, locals) != 0 {
+                exec_func_stmt(design, s, vals, then_s, mut locals, fn_name)
+            } else if has_else {
+                exec_func_stmt(design, s, vals, else_s, mut locals, fn_name)
+            } else { (locals.lookup(fn_name) ?? 0, false) }
+        },
+        .Return { expr, has_expr, .. } => {
+            let rv = if has_expr { eval_func_expr(design, s, vals, expr, locals) } else { locals.lookup(fn_name) ?? 0 }
+            (rv, true)
+        },
+        .For { init, cond, step, body, .. } => {
+            let _ = exec_func_stmt(design, s, vals, init, mut locals, fn_name)
+            for _i in 0..1024 {
+                if eval_func_expr(design, s, vals, cond, locals) == 0 { break }
+                let (rv, dr) = exec_func_stmt(design, s, vals, body, mut locals, fn_name)
+                if dr { return (rv, true) }
+                let _ = exec_func_stmt(design, s, vals, step, mut locals, fn_name)
+            }
+            (locals.lookup(fn_name) ?? 0, false)
+        },
+        _ => (locals.lookup(fn_name) ?? 0, false),
+    }
+}
+
 priv fn parity(x: u64) -> u64 {
     let p: u64 = 0
     let v = x
@@ -363,12 +507,18 @@ pub fn expr_width(design: reddysim.elab.FlatDesign, id: u64) -> u64 {
         .PartSelect { hi, lo, .. } => if hi >= lo { (hi - lo) + 1 } else { (lo - hi) + 1 },
         .IndexedPartSelect { width, .. } => width,
         .SysCall { .. } => 32,
+        .FuncCall { name, .. } => {
+            for fd in design.funcs {
+                if fd.name == name { return fd.ret_width }
+            }
+            32
+        },
         .Unary { op, rhs } => match op {
             .LogNot | .RedAnd | .RedOr | .RedXor | .RedNand | .RedNor | .RedXnor => 1,
             _ => expr_width(design, rhs),
         },
         .Binary { op, lhs, rhs } => match op {
-            .LogAnd | .LogOr | .Eq | .Neq | .Lt | .Le | .Gt | .Ge => 1,
+            .LogAnd | .LogOr | .Eq | .Neq | .CaseEq | .CaseNeq | .Lt | .Le | .Gt | .Ge => 1,
             _ => {
                 let lw = expr_width(design, lhs)
                 let rw = expr_width(design, rhs)
@@ -529,14 +679,23 @@ priv fn exec_stmt(
             if cv != 0 { exec_stmt(design, mut s, then_s, snapshot, is_seq) }
             else if has_else { exec_stmt(design, mut s, else_s, snapshot, is_seq) }
         },
-        .Case { expr, arms, .. } => {
+        .Case { expr, arms, kind, .. } => {
             let ev = if is_seq { eval_expr(design, s, snapshot, expr) } else { eval_expr(design, s, s.vals, expr) }
             let matched = false
             for arm in arms {
                 if arm.is_default { continue }
                 for m in arm.matches {
-                    let mv = if is_seq { eval_expr(design, s, snapshot, m) } else { eval_expr(design, s, s.vals, m) }
-                    if ev == mv {
+                    let is_match = match design.exprs[m] {
+                        .Num(lit) if (kind is .Casez | .Casex) && lit.has_xz => {
+                            let care = ~lit.xz_mask
+                            (ev & care) == (lit.value & care)
+                        },
+                        _ => {
+                            let mv = if is_seq { eval_expr(design, s, snapshot, m) } else { eval_expr(design, s, s.vals, m) }
+                            ev == mv
+                        },
+                    }
+                    if is_match {
                         exec_stmt(design, mut s, arm.body, snapshot, is_seq)
                         matched = true
                         break
@@ -601,8 +760,13 @@ priv fn exec_stmt(
                 s.stdout_log.push("[ERROR line $line] ")
                 s.stdout_log.push(msg)
                 s.stdout_log.push("\n")
+            } else if name == "$$dumpfile" && args.len() >= 1 {
+                if design.exprs[args[0]] is .StringLit(df) {
+                    s.dump_file = df.clone()
+                }
             }
         },
+        .Return { .. } => {},
         .Finish { code, is_fatal, line } => {
             s.finished = true
             s.exit_code = if is_fatal { 1u8 } else { code.to_u8() }

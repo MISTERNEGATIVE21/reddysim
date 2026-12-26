@@ -4,6 +4,7 @@ Item {
     id: root
     property int rowHeight: 36
     property int rulerHeight: 28
+    property int topOffset: 0
     property int scrollY: 0
     property int versionTrigger: backend.waveVersion
     property int dragStartX: 0
@@ -45,7 +46,7 @@ Item {
             var vSpan = Math.max(1.0, backend.viewSpan)
             var vEnd = vStart + vSpan
             var sigs = backend.waveSignals
-            var rH = root.rulerHeight
+            var rH = root.rulerHeight + root.topOffset
             var rowH = root.rowHeight
 
             function tToX(t) {
@@ -114,7 +115,7 @@ Item {
                 var yLo = yTop + rowH - 7
 
                 // Selected row tint
-                if (i === backend.selectedSignal) {
+                if (sig.index === backend.selectedSignal) {
                     ctx.fillStyle = backend.isLight ? "rgba(224,62,75,0.09)" : "rgba(224,62,75,0.14)"
                     ctx.fillRect(0, yTop, W, rowH)
                 }
@@ -126,7 +127,7 @@ Item {
                 ctx.lineTo(W, yTop + rowH - 0.5)
                 ctx.stroke()
 
-                var segs = backend.signalSegments(i, vStart, vEnd)
+                var segs = backend.signalSegments(sig.index, vStart, vEnd)
                 if (sig.width <= 1) {
                     // 1-bit crisp digital square wave
                     ctx.lineWidth = 2
@@ -280,10 +281,10 @@ Item {
             if (!root.movedDuringDrag && mouse.button === Qt.LeftButton) {
                 var t = backend.viewStart + (mouse.x / Math.max(1, width)) * backend.viewSpan
                 backend.setCursorAtTime(t)
-                if (mouse.y > root.rulerHeight) {
-                    var row = Math.floor((mouse.y + root.scrollY - root.rulerHeight) / root.rowHeight)
+                if (mouse.y > root.rulerHeight + root.topOffset) {
+                    var row = Math.floor((mouse.y + root.scrollY - (root.rulerHeight + root.topOffset)) / root.rowHeight)
                     if (row >= 0 && row < backend.waveSignals.length)
-                        backend.selectedSignal = row
+                        backend.selectedSignal = backend.waveSignals[row].index
                 }
             }
         }

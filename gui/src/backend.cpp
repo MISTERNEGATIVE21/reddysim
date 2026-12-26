@@ -453,11 +453,28 @@ void Backend::openVcdFile(const QString &path, const QString &label) {
     emit statusChanged();
 }
 
+int Backend::totalSignalCount() const {
+    return m_wave.traces.size();
+}
+
+void Backend::setSignalFilter(const QString &f) {
+    if (m_signalFilter == f)
+        return;
+    m_signalFilter = f;
+    rebuildWaveVariant();
+    m_waveVersion++;
+    emit waveChanged();
+    emit viewChanged();
+}
+
 void Backend::rebuildWaveVariant() {
     m_waveSignalsVariant.clear();
     const uint64_t ct = static_cast<uint64_t>(std::max(0.0, m_cursorTime));
+    const QString needle = m_signalFilter.trimmed().toLower();
     for (int i = 0; i < m_wave.traces.size(); ++i) {
         const auto &sig = m_wave.traces[i];
+        if (!needle.isEmpty() && !sig.name.toLower().contains(needle))
+            continue;
         QVariantMap m;
         m.insert(QStringLiteral("index"), i);
         m.insert(QStringLiteral("name"), sig.name);

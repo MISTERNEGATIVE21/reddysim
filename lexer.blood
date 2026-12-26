@@ -71,6 +71,15 @@ priv fn keyword_kind(word: str) -> reddysim.ast.TokKind {
         "endfunction" => .KwEndfunction,
         "return" => .KwReturn,
         "automatic" => .KwAutomatic,
+        "package" => .KwPackage,
+        "endpackage" => .KwEndpackage,
+        "import" => .KwImport,
+        "interface" => .KwInterface,
+        "endinterface" => .KwEndinterface,
+        "modport" => .KwModport,
+        "generate" => .KwGenerate,
+        "endgenerate" => .KwEndgenerate,
+        "genvar" => .KwGenvar,
         _ => .Ident,
     }
 }
@@ -244,6 +253,7 @@ pub fn tokenize(src: str) -> (Vec<reddysim.ast.Token>, Vec<reddysim.ast.Diag>) {
         if b == 60u8 && b2 == 60u8 { tokens.push(reddysim.ast.Token { kind: .LtLt, text: "<<", line: sl, col: sc }); i += 2; col += 2; continue }
         if b == 62u8 && b2 == 61u8 { tokens.push(reddysim.ast.Token { kind: .GtEq, text: ">=", line: sl, col: sc }); i += 2; col += 2; continue }
         if b == 62u8 && b2 == 62u8 { tokens.push(reddysim.ast.Token { kind: .GtGt, text: ">>", line: sl, col: sc }); i += 2; col += 2; continue }
+        if b == 58u8 && b2 == 58u8 { tokens.push(reddysim.ast.Token { kind: .ColonColon, text: "::", line: sl, col: sc }); i += 2; col += 2; continue }
         if b == 38u8 && b2 == 38u8 { tokens.push(reddysim.ast.Token { kind: .AmpAmp, text: "&&", line: sl, col: sc }); i += 2; col += 2; continue }
         if b == 124u8 && b2 == 124u8 { tokens.push(reddysim.ast.Token { kind: .PipePipe, text: "||", line: sl, col: sc }); i += 2; col += 2; continue }
         if b == 42u8 && b2 == 42u8 { tokens.push(reddysim.ast.Token { kind: .StarStar, text: "**", line: sl, col: sc }); i += 2; col += 2; continue }

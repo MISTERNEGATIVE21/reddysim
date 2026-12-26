@@ -82,6 +82,16 @@ pub enum TokKind {
     KwEndfunction,
     KwReturn,
     KwAutomatic,
+    KwPackage,
+    KwEndpackage,
+    KwImport,
+    KwInterface,
+    KwEndinterface,
+    KwModport,
+    KwGenerate,
+    KwEndgenerate,
+    KwGenvar,
+    ColonColon, // ::
     // Punctuation
     LParen,
     RParen,
@@ -153,6 +163,7 @@ pub struct NumLit {
     width: u64,
     sized: bool,
     has_xz: bool,
+    xz_mask: u64 = 0,
 }
 
 @derive(Copy, Eq, Show)
@@ -231,6 +242,8 @@ pub enum BinOp {
     Ashr,
     Eq,
     Neq,
+    CaseEq,
+    CaseNeq,
     Lt,
     Le,
     Gt,
@@ -245,6 +258,7 @@ pub enum Expr {
     PartSelect { name: str, hi: u64, lo: u64 },
     IndexedPartSelect { name: str, base: u64, width: u64, ascending: bool },
     SysCall { name: str, args: Vec<u64> },
+    FuncCall { name: str, args: Vec<u64> },
     StringLit(str),
     Unary { op: UnaryOp, rhs: u64 },
     Binary { op: BinOp, lhs: u64, rhs: u64 },
@@ -300,6 +314,7 @@ pub enum Stmt {
     Repeat { count: u64, body: u64, line: u64 },
     Assert { cond: u64, msg: str, has_else: bool, else_s: u64, line: u64 },
     SysTask { name: str, args: Vec<u64>, line: u64 },
+    Return { expr: u64, has_expr: bool, line: u64 },
     Finish { code: u64, is_fatal: bool, line: u64 },
 }
 
@@ -362,6 +377,15 @@ pub struct ModuleInst {
 }
 
 @derive(Eq, Show)
+pub struct FuncDef {
+    name: str,
+    ret_width: u64,
+    params: Vec<(str, u64)>, // (name, width)
+    body: u64,
+    line: u64,
+}
+
+@derive(Eq, Show)
 pub struct EnumDef {
     type_name: str,
     width: u64,
@@ -373,6 +397,7 @@ pub struct Module {
     name: str,
     params: Vec<ParamDecl>,
     enums: Vec<EnumDef> = [],
+    funcs: Vec<FuncDef> = [],
     nets: Vec<NetDecl>,
     assigns: Vec<ContAssign>,
     always_blocks: Vec<AlwaysBlock>,
@@ -448,6 +473,7 @@ pub fn parse_verilog_num(raw: str) -> NumLit {
             else if base_ch == 111u8 || base_ch == 79u8 { 8 }         // o/O
             else { 10 }                                               // d/D
         let val: u64 = 0
+        let xz_mask: u64 = 0
         let has_xz = false
         for i in 0..digits.len() {
             let b = digits.byte(i)
@@ -458,13 +484,17 @@ pub fn parse_verilog_num(raw: str) -> NumLit {
                     has_xz = true
                     0
                 } else { 0 }
+            let is_wild = b == 120u8 || b == 88u8 || b == 122u8 || b == 90u8 || b == 63u8
+            let mask_digit: u64 = if is_wild { radix - 1 } else { 0 }
             val = (val * radix) + d
+            xz_mask = (xz_mask * radix) + mask_digit
         }
         let masked = mask_bits(val, width)
-        NumLit { value: masked, width, sized, has_xz }
+        let masked_xz = mask_bits(xz_mask, width)
+        NumLit { value: masked, width, sized, has_xz, xz_mask: masked_xz }
     } else {
         let val = std.num.parse_u64(clean) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
-        NumLit { value: val, width: 32, sized: false, has_xz: false }
+        NumLit { value: val, width: 32, sized: false, has_xz: false, xz_mask: 0 }
     }
 }
 

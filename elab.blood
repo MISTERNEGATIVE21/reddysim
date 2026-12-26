@@ -57,6 +57,7 @@ pub struct FlatDesign {
     seq_blocks: Vec<FlatAlways>,
     initial_blocks: Vec<FlatAlways> = [],
     latch_blocks: Vec<FlatAlways> = [],
+    funcs: Vec<reddysim.ast.FuncDef> = [],
     comb_order: Vec<CombItemRef>,
     clocks: Vec<str>,
     diags: Vec<reddysim.ast.Diag>,
@@ -187,6 +188,13 @@ priv fn rewrite_expr(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u
             for a in args { nargs.push(rewrite_expr(mut d, a, prefix, params)) }
             let nid = d.exprs.len()
             d.exprs.push(.SysCall { name, args: nargs })
+            nid
+        },
+        .FuncCall { name, args } => {
+            let nargs: Vec<u64> = []
+            for a in args { nargs.push(rewrite_expr(mut d, a, prefix, params)) }
+            let nid = d.exprs.len()
+            d.exprs.push(.FuncCall { name, args: nargs })
             nid
         },
         .StringLit(s) => {
@@ -333,6 +341,12 @@ priv fn rewrite_stmt(mut d: FlatDesign, id: u64, prefix: str, params: Map<str, u
             d.stmts.push(.SysTask { name, args: nargs, line })
             nid
         },
+        .Return { expr, has_expr, line } => {
+            let ne = if has_expr { rewrite_expr(mut d, expr, prefix, params) } else { 0 }
+            let nid = d.stmts.len()
+            d.stmts.push(.Return { expr: ne, has_expr, line })
+            nid
+        },
         .Finish { code, is_fatal, line } => {
             let nid = d.stmts.len()
             d.stmts.push(.Finish { code, is_fatal, line })
@@ -427,6 +441,14 @@ priv fn flatten_module(
     for p in m.params {
         let v = overrides.lookup(p.name) ?? eval_param(d, p.value_expr, params)
         params.insert(p.name.clone(), v)
+    }
+
+    // Carry module/package function defs into flat design (only at top/unique name)
+    for fd in m.funcs {
+        let exists = for ef in d.funcs {
+            if ef.name == fd.name { break true }
+        } else { false }
+        if !exists { d.funcs.push(fd.clone()) }
     }
 
     // Add nets as FlatSignals
@@ -631,6 +653,9 @@ priv fn collect_expr_reads(d: FlatDesign, id: u64, mut reads: Set<str>, line: u6
         .SysCall { args, .. } => {
             for a in args { collect_expr_reads(d, a, mut reads, line, mut diags) }
         },
+        .FuncCall { args, .. } => {
+            for a in args { collect_expr_reads(d, a, mut reads, line, mut diags) }
+        },
         .StringLit(_) => {},
         .Unary { rhs, .. } => collect_expr_reads(d, rhs, mut reads, line, mut diags),
         .Binary { lhs, rhs, .. } => {
@@ -694,6 +719,9 @@ priv fn collect_stmt_rw(d: FlatDesign, id: u64, mut reads: Set<str>, mut writes:
         },
         .SysTask { args, line, .. } => {
             for a in args { collect_expr_reads(d, a, mut reads, line, mut diags) }
+        },
+        .Return { expr, has_expr, line } => {
+            if has_expr { collect_expr_reads(d, expr, mut reads, line, mut diags) }
         },
         .Finish { .. } => {},
     }

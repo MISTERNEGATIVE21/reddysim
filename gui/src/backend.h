@@ -46,6 +46,8 @@ class Backend : public QObject {
     Q_PROPERTY(double markerTime READ markerTime NOTIFY viewChanged)
     Q_PROPERTY(int selectedSignal READ selectedSignal WRITE setSelectedSignal NOTIFY viewChanged)
     Q_PROPERTY(QVariantList waveSignals READ waveSignals NOTIFY waveChanged)
+    Q_PROPERTY(QString signalFilter READ signalFilter WRITE setSignalFilter NOTIFY waveChanged)
+    Q_PROPERTY(int totalSignalCount READ totalSignalCount NOTIFY waveChanged)
     Q_PROPERTY(int waveVersion READ waveVersion NOTIFY viewChanged)
 
     // UI Tab: 0 = Waves, 1 = Source, 2 = Console
@@ -98,6 +100,9 @@ public:
     int selectedSignal() const { return m_selectedSignal; }
     void setSelectedSignal(int idx);
     QVariantList waveSignals() const { return m_waveSignalsVariant; }
+    QString signalFilter() const { return m_signalFilter; }
+    void setSignalFilter(const QString &f);
+    int totalSignalCount() const;
     int waveVersion() const { return m_waveVersion; }
 
     int activeTab() const { return m_activeTab; }
@@ -196,6 +201,7 @@ private:
 
     reddysim::WaveData m_wave;
     QVariantList m_waveSignalsVariant;
+    QString m_signalFilter;
     double m_viewStart = 0.0;
     double m_viewSpan = 10.0;
     double m_cursorTime = 0.0;

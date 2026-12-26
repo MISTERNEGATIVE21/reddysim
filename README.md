@@ -14,7 +14,7 @@
 
 - **Native Desktop GUI (`reddysim-gui`, Qt 6 Quick)** — modern GPU-accelerated desktop app that drives the Blood `reddysim` engine directly and follows your live Omarchy theme:
   - File Explorer sidebar with live search & `ALL` / `RTL` / `VCD` / `STIM` filter pills
-  - High-DPI interactive **Waveform Canvas** (wheel zoom at pointer, click-drag pan, click cursor, `Shift+Click` / right-click marker with live **`Δt`**, per-signal radix toggle, edge jumping, 440+ signal VCD scrolling)
+  - High-DPI interactive **Waveform Canvas** (wheel zoom at pointer, click-drag pan, click cursor, `Shift+Click` / right-click marker with live **`Δt`**, **`Ctrl+F` signal search/filter** for 440+ signal VCDs, per-signal radix toggle, edge jumping)
   - Integrated **Source Editor** (`Ctrl+S` atomic save, `Save & Wave`) and **Console** output tab
   - One-click toolbar actions: **▶ Wave**, **⚡ Run TB**, **✓ Lint**, **Info**, **Emit C**, **Emit Blood**
 - **Interactive launcher TUI (`reddysim` / `reddysim tui`)** — browse `.v`, `.sv`, `.vcd`, and `.stim` files, filter by type, run lint/info/sim/codegen with a single key, and jump straight into waveforms.
@@ -26,13 +26,13 @@
   - Auto-falls back to `--static` snapshot mode when piped or non-TTY
 - **Verilog / IEEE 1800-2023 SystemVerilog engine**
   - **Preprocessor (`preproc.blood`, Clause 22):** `` `define `` (object & function-like macros), `` `undef ``, nested `` `ifdef ``/`` `ifndef ``/`` `elsif ``/`` `else ``/`` `endif ``, `` `include `` with `-I DIR`, `-D NAME[=VAL]`, and line continuations `\`.
-  - **Lexer & Parser (Clauses 6, 9–12, 16, 20–21):** modules, ANSI/non-ANSI ports, `parameter`/`localparam`, `typedef enum` (global & local), SV types (`logic`, `bit`, `byte`, `int`, `shortint`, `longint`, `integer`), unpacked memory arrays (`logic [7:0] mem [0:DEPTH-1]`), `assign`, `always`/`always_ff`/`always_comb`/`always_latch`/`initial`, `if`/`else`, `case`/`casez`/`casex`/`default`, `unique`/`priority`, `for`/`while`/`repeat`, compound ops (`+=`, `-=`, `&=`, `|=`, `^=`, `++`, `--`), `**`, `~^`/`^~`, reductions (`&`, `|`, `^`, `~&`, `~|`, `~^`), indexed part-select (`[base +: width]` / `[base -: width]`), `{...}` concat, `{N{...}}` replication, immediate `assert`, `$clog2`, `$signed`/`$unsigned`, `$display`/`$write`/`$info`/`$warning`/`$error`/`$fatal`/`$finish`, and hierarchical instantiations.
+  - **Lexer & Parser (Clauses 6, 9–13, 16, 20–21, 26–27):** modules, `package`/`endpackage`/`import`, `interface`/`endinterface`, `function`/`endfunction`/`return` (with live evaluation!), `genvar`/`generate` (`for` loop unrolling & `if` branches), ANSI/non-ANSI ports, `parameter`/`localparam`, `typedef enum` (global & local), SV types (`logic`, `bit`, `byte`, `int`, `shortint`, `longint`, `integer`), unpacked memory arrays (`logic [7:0] mem [0:DEPTH-1]`), `assign`, `always`/`always_ff`/`always_comb`/`always_latch`/`initial`, `if`/`else`, `case`/`casez`/`casex` (real `?`/`z`/`x` wildcard matching!), `unique`/`priority`, `for`/`while`/`repeat`, compound ops (`+=`, `-=`, `&=`, `|=`, `^=`, `++`, `--`), `===`/`!==`, `**`, `~^`/`^~`, reductions (`&`, `|`, `^`, `~&`, `~|`, `~^`), indexed part-select (`[base +: width]` / `[base -: width]`), `{...}` concat, `{N{...}}` replication, immediate `assert`, `$clog2`, `$signed`/`$unsigned`, `$readmemh`/`$readmemb`, `$dumpfile`, `$display`/`$write`/`$info`/`$warning`/`$error`/`$fatal`/`$finish`, and hierarchical instantiations.
   - **Elaboration & static lint:** hierarchy flattening, constant folding (`$clog2`, `**`, params), undeclared signal checks, multi-driver warnings, 3-color DFS combinational loop detection, and topological scheduling.
   - **Simulator & testbench runner:** cycle-accurate combinational settling, `posedge`/`negedge`/level edge detection, two-phase non-blocking commit (including array elements), `initial` block execution (`reddysim run`), assertions counter, stimulus scripts (`set`/`eval`/`tick`/`check`/`print`), and IEEE 1364 VCD dumping.
 - **Verilator-style code generation**
   - `emit-c` — generates `V<top>.h`, `V<top>.c`, and `V<top>_main.c` (`V<top>_init` / `V<top>_eval`)
   - `compile` — generates C and compiles a native executable via `clang`
-  - `emit-blood` — generates a standalone pure-Blood `V<top>.blood` simulation model
+  - `emit-blood` — generates a standalone pure-Blood `V<top>.blood` simulation model with full `always_comb` and `always_ff` (two-phase NBA shadow struct + edge detection) lowering
 
 ---
 
@@ -166,7 +166,7 @@ reddysim/
 
 REDDY SIM is grounded in **IEEE Std 1800-2023** and its SV-2023 examples are cross-checked against `verilator 5.054 --lint-only -Wall`. It implements the core **2-state, up-to-64-bit synthesizable RTL + lightweight testbench subset** (preprocessor, `typedef enum`, unpacked arrays, `$clog2`, `always_ff`/`always_comb`/`initial`, `for`/`while`/`repeat`, immediate `assert`, `$display`/`$finish`, indexed part-selects, reductions, `**`, compound assignments, hierarchy flattening, loop detection, C/Blood codegen, VCD viewer, and interactive TUI).
 
-**Not yet implemented** (IEEE 1800-2023 full spec / full Verilator parity is multi-hundred-thousand-LOC territory): 4-state `X`/`Z` arithmetic simulation, `class`/OOP & UVM, constrained randomization (`rand`/`constraint`), concurrent SVA properties/sequences, `interface`/`modport`/`package`, `generate` loops, function body evaluation/inlining, DPI-C/VPI, multi-threaded partitioned scheduling, and full `always_ff`/`always_comb` lowering in `emit-blood`.
+**Not yet implemented** (IEEE 1800-2023 full spec / full Verilator parity is multi-hundred-thousand-LOC territory): full 4-state `X`/`Z` bit-plane arithmetic simulation (VCD viewer & `casez`/`casex` wildcards are supported), `class`/OOP & UVM, constrained randomization (`rand`/`constraint`), concurrent SVA properties/sequences, `modport` direction checking, DPI-C/VPI, and multi-threaded partitioned scheduling.
 
 ---
 
