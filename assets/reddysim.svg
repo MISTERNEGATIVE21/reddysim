@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3b0a0e"/>
+      <stop offset="55%" stop-color="#6e1119"/>
+      <stop offset="100%" stop-color="#1a0608"/>
+    </linearGradient>
+    <linearGradient id="trace" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff6b6b"/>
+      <stop offset="50%" stop-color="#ffd166"/>
+      <stop offset="100%" stop-color="#4dd0e1"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded square badge -->
+  <rect x="12" y="12" width="232" height="232" rx="48" fill="url(#bg)" stroke="#a41623" stroke-width="6"/>
+  <!-- Subtle eddy-current concentric rings -->
+  <circle cx="128" cy="128" r="78" fill="none" stroke="#ff4d5a" stroke-opacity="0.16" stroke-width="4"/>
+  <circle cx="128" cy="128" r="54" fill="none" stroke="#ff4d5a" stroke-opacity="0.24" stroke-width="4"/>
+  <!-- Subtle timing grid lines -->
+  <g stroke="#ffffff" stroke-opacity="0.08" stroke-width="2">
+    <line x1="64" y1="44" x2="64" y2="212"/>
+    <line x1="128" y1="44" x2="128" y2="212"/>
+    <line x1="192" y1="44" x2="192" y2="212"/>
+  </g>
+  <!-- Top digital clock square wave -->
+  <polyline points="36,92 64,92 64,62 96,62 96,92 128,92 128,62 160,62 160,92 192,92 192,62 220,62"
+            fill="none" stroke="url(#trace)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Middle bus diamond trace -->
+  <polyline points="36,144 64,144 76,126 116,126 128,144 140,126 180,126 192,144 220,144"
+            fill="none" stroke="#ffd166" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <polyline points="36,144 64,144 76,162 116,162 128,144 140,162 180,162 192,144 220,144"
+            fill="none" stroke="#ffd166" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Bottom signal pulse -->
+  <polyline points="36,196 108,196 120,176 168,176 180,196 220,196"
+            fill="none" stroke="#4dd0e1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
