@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14080a"/>
+      <stop offset="55%" stop-color="#1f0a0e"/>
+      <stop offset="100%" stop-color="#0d0e14"/>
+    </linearGradient>
+    <linearGradient id="badgeBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#4d0d13"/>
+      <stop offset="100%" stop-color="#1f0609"/>
+    </linearGradient>
+    <linearGradient id="clkGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff6b6b"/>
+      <stop offset="50%" stop-color="#ffd166"/>
+      <stop offset="100%" stop-color="#4dd0e1"/>
+    </linearGradient>
+    <linearGradient id="hdrBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b141e"/>
+      <stop offset="100%" stop-color="#5c0d15"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect width="1200" height="480" rx="20" fill="url(#bg)"/>
+  <!-- Subtle background grid -->
+  <g stroke="#ffffff" stroke-opacity="0.035" stroke-width="1">
+    <line x1="120" y1="0" x2="120" y2="480"/><line x1="240" y1="0" x2="240" y2="480"/>
+    <line x1="360" y1="0" x2="360" y2="480"/><line x1="480" y1="0" x2="480" y2="480"/>
+    <line x1="600" y1="0" x2="600" y2="480"/><line x1="720" y1="0" x2="720" y2="480"/>
+    <line x1="840" y1="0" x2="840" y2="480"/><line x1="960" y1="0" x2="960" y2="480"/>
+    <line x1="1080" y1="0" x2="1080" y2="480"/>
+    <line x1="0" y1="120" x2="1200" y2="120"/><line x1="0" y1="240" x2="1200" y2="240"/>
+    <line x1="0" y1="360" x2="1200" y2="360"/>
+  </g>
+  <!-- Outer accent border -->
+  <rect x="2" y="2" width="1196" height="476" rx="18" fill="none" stroke="#a41623" stroke-opacity="0.55" stroke-width="2"/>
+
+  <!-- Hero row: Icon + Title + Tagline -->
+  <g transform="translate(48, 34)">
+    <rect x="0" y="0" width="96" height="96" rx="20" fill="url(#badgeBg)" stroke="#a41623" stroke-width="3"/>
+    <circle cx="48" cy="48" r="30" fill="none" stroke="#ff4d5a" stroke-opacity="0.18" stroke-width="2"/>
+    <circle cx="48" cy="48" r="20" fill="none" stroke="#ff4d5a" stroke-opacity="0.28" stroke-width="2"/>
+    <polyline points="14,34 25,34 25,22 37,22 37,34 49,34 49,22 61,22 61,34 73,34 73,22 82,22"
+              fill="none" stroke="url(#clkGrad)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <polyline points="14,54 25,54 30,47 44,47 49,54 54,47 68,47 73,54 82,54"
+              fill="none" stroke="#ffd166" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <polyline points="14,54 25,54 30,61 44,61 49,54 54,61 68,61 73,54 82,54"
+              fill="none" stroke="#ffd166" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <polyline points="14,74 40,74 45,66 64,66 69,74 82,74"
+              fill="none" stroke="#4dd0e1" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <text x="168" y="82" font-family="DejaVu Sans, Inter, sans-serif" font-weight="800" font-size="52" fill="#f8fafc" letter-spacing="2">REDDY SIM</text>
+  <text x="170" y="114" font-family="DejaVu Sans, Inter, sans-serif" font-size="17" fill="#fca5a5">Blood-red + Eddy current</text>
+  <text x="396" y="114" font-family="DejaVu Sans, Inter, sans-serif" font-size="17" fill="#94a3b8">·  Verilog Engine &amp; Wave Viewer in Blood</text>
+
+  <!-- Feature pills -->
+  <g font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="600">
+    <rect x="858" y="46" width="136" height="30" rx="15" fill="#2e1116" stroke="#a41623" stroke-width="1.5"/>
+    <text x="926" y="66" text-anchor="middle" fill="#fecaca">Verilog / SV</text>
+    <rect x="1006" y="46" width="146" height="30" rx="15" fill="#102229" stroke="#22869a" stroke-width="1.5"/>
+    <text x="1079" y="66" text-anchor="middle" fill="#a5f3fc">VCD Viewer</text>
+    <rect x="858" y="86" width="136" height="30" rx="15" fill="#292010" stroke="#a17920" stroke-width="1.5"/>
+    <text x="926" y="106" text-anchor="middle" fill="#fde68a">C &amp; Blood Gen</text>
+    <rect x="1006" y="86" width="146" height="30" rx="15" fill="#1b1429" stroke="#7c4dba" stroke-width="1.5"/>
+    <text x="1079" y="106" text-anchor="middle" fill="#e9d5ff">Zero C Deps</text>
+  </g>
+
+  <!-- Terminal frame showing authentic waveform viewer -->
+  <g transform="translate(48, 152)">
+    <rect x="0" y="0" width="1104" height="292" rx="12" fill="#0f1117" stroke="#3b2228" stroke-width="2"/>
+    <!-- Window titlebar -->
+    <rect x="0" y="0" width="1104" height="32" rx="12" fill="#1a161c"/>
+    <rect x="0" y="18" width="1104" height="14" fill="#1a161c"/>
+    <circle cx="20" cy="16" r="6" fill="#ff5f56"/>
+    <circle cx="40" cy="16" r="6" fill="#ffbd2e"/>
+    <circle cx="60" cy="16" r="6" fill="#27c93f"/>
+    <text x="552" y="21" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" fill="#94a3b8">reddysim wave examples/fsm_moore1011.v --stim examples/fsm.stim</text>
+
+    <!-- Viewer crimson header bar -->
+    <rect x="10" y="40" width="1084" height="26" rx="4" fill="url(#hdrBar)"/>
+    <text x="20" y="58" font-family="DejaVu Sans Mono, monospace" font-size="13.5" font-weight="700" fill="#ffffff">REDDY SIM wave   │   moore1011   │   1ns   │   t=60ns [0..85]   m=20ns   Δt=40ns</text>
+
+    <!-- Time ruler -->
+    <g font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">
+      <text x="22" y="88">Signal</text>
+      <text x="240" y="88">Width</text>
+      <text x="304" y="88">Val</text>
+      <text x="394" y="88">0</text>
+      <text x="502" y="88">15</text>
+      <text x="614" y="88">30</text>
+      <text x="726" y="88">45</text>
+      <text x="838" y="88">60</text>
+      <text x="950" y="88">75</text>
+      <text x="1058" y="88">85</text>
+    </g>
+    <line x1="20" y1="96" x2="1084" y2="96" stroke="#334155" stroke-width="1.5"/>
+    <!-- Marker (m=20ns) & Cursor (t=60ns) vertical lines -->
+    <line x1="548" y1="96" x2="548" y2="254" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4,4"/>
+    <polygon points="543,95 553,95 548,103" fill="#f59e0b"/>
+    <line x1="846" y1="96" x2="846" y2="254" stroke="#e879f9" stroke-width="2"/>
+    <polygon points="840,95 852,95 846,103" fill="#e879f9"/>
+
+    <!-- Selected row highlight (det) -->
+    <rect x="10" y="189" width="1084" height="30" rx="3" fill="#2a161b"/>
+
+    <!-- Signal labels -->
+    <g font-family="DejaVu Sans Mono, monospace" font-size="13.5">
+      <text x="22" y="124" fill="#e2e8f0">  clk</text>
+      <text x="246" y="124" fill="#64748b">1b</text>
+      <text x="304" y="124" fill="#fde68a">1</text>
+
+      <text x="22" y="153" fill="#e2e8f0">  rst_n</text>
+      <text x="246" y="153" fill="#64748b">1b</text>
+      <text x="304" y="153" fill="#fde68a">1</text>
+
+      <text x="22" y="182" fill="#e2e8f0">  din</text>
+      <text x="246" y="182" fill="#64748b">1b</text>
+      <text x="304" y="182" fill="#fde68a">1</text>
+
+      <text x="22" y="210" font-weight="700" fill="#ffffff">▸ det</text>
+      <text x="246" y="210" fill="#fca5a5">1b</text>
+      <text x="304" y="210" font-weight="700" fill="#4ade80">1</text>
+
+      <text x="22" y="240" fill="#e2e8f0">  state</text>
+      <text x="246" y="240" fill="#64748b">3b</text>
+      <text x="304" y="240" fill="#93c5fd">0x4</text>
+    </g>
+    <line x1="380" y1="96" x2="380" y2="254" stroke="#334155" stroke-width="1"/>
+
+    <!-- Vector digital waveforms -->
+    <!-- clk -->
+    <polyline points="396,126 432,126 432,108 469,108 469,126 507,126 507,108 545,108 545,126 582,126 582,108 620,108 620,126 657,126 657,108 695,108 695,126 732,126 732,108 770,108 770,126 808,126 808,108 846,108 846,126 883,126 883,108 921,108 921,126 958,126 958,108 996,108 996,126 1034,126 1034,108 1072,108"
+              fill="none" stroke="#4ade80" stroke-width="2.5" stroke-linejoin="round"/>
+    <!-- rst_n -->
+    <polyline points="396,155 545,155 545,137 1072,137"
+              fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linejoin="round"/>
+    <!-- din: 1, 0, 1, 1, 0, 1, 1 -->
+    <polyline points="396,184 545,184 545,166 620,166 620,184 695,184 695,166 846,166 846,184 921,184 921,166 1072,166"
+              fill="none" stroke="#fbbf24" stroke-width="2.5" stroke-linejoin="round"/>
+    <!-- det: high on S4 at t=60 and t=90 -->
+    <polyline points="396,213 770,213 770,195 858,195 858,213 996,213 996,195 1072,195"
+              fill="none" stroke="#4ade80" stroke-width="3" stroke-linejoin="round"/>
+
+    <!-- state bus (diamonds + labels) -->
+    <g stroke="#60a5fa" stroke-width="2" fill="#172554">
+      <polygon points="396,234 402,223 540,223 545,234 540,245 402,245"/>
+      <polygon points="545,234 551,223 614,223 620,234 614,245 551,245"/>
+      <polygon points="620,234 626,223 689,223 695,234 689,245 626,245"/>
+      <polygon points="695,234 701,223 764,223 770,234 764,245 701,245"/>
+      <polygon points="770,234 776,223 852,223 858,234 852,245 776,245"/>
+      <polygon points="858,234 864,223 915,223 921,234 915,245 864,245"/>
+      <polygon points="921,234 927,223 990,223 996,234 990,245 927,245"/>
+      <polygon points="996,234 1002,223 1068,223 1072,234 1068,245 1002,245"/>
+    </g>
+    <g font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#dbeafe" text-anchor="middle">
+      <text x="470" y="238">0x0</text>
+      <text x="582" y="238">0x1</text>
+      <text x="657" y="238">0x2</text>
+      <text x="732" y="238">0x3</text>
+      <text x="814" y="238" fill="#4ade80">0x4</text>
+      <text x="889" y="238">0x2</text>
+      <text x="958" y="238">0x3</text>
+      <text x="1034" y="238" fill="#4ade80">0x4</text>
+    </g>
+
+    <!-- Bottom keybind bar -->
+    <rect x="10" y="259" width="1084" height="24" rx="4" fill="#1e222a"/>
+    <text x="20" y="275" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">j/k:sig   h/l:cur   H/L:pan   +/-:zoom   f:fit   n/p:edge   r:radix   m:mark   g/G:ends   q:quit</text>
+  </g>
+</svg>

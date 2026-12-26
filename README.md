@@ -1,6 +1,12 @@
+<div align="center">
+
+<img src="assets/reddysim-banner.png" alt="REDDY SIM — Verilog Engine, Wave Viewer &amp; TUI written in Blood" width="100%">
+
 # ⚡ REDDY SIM
 
 > **Blood (Red) + Eddy current** — a standalone Verilog/SystemVerilog simulation engine, linter, code generator, **Surfer-style terminal waveform viewer**, and **interactive launcher TUI** written in [Blood](https://github.com/anomalyco/blood).
+
+</div>
 
 ---
 
