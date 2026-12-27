@@ -1,0 +1,168 @@
+namespace reddysim.sva
+
+/// IEEE 1800-2023 Clause 16 Concurrent SVA Property kinds.
+@derive(Eq, Show)
+pub enum PropKind {
+    /// `assert property (@(posedge clk) sig)`
+    Always { sig: str },
+    /// `assert property (@(posedge clk) !sig)`
+    Never { sig: str },
+    /// `assert property (@(posedge clk) ante |-> cons)` (same cycle)
+    ImpliesSame { ante: str, cons: str },
+    /// `assert property (@(posedge clk) ante |=> cons)` (next cycle)
+    ImpliesNext { ante: str, cons: str },
+    /// `assert property (@(posedge clk) ante |-> ##delay cons)`
+    ImpliesDelay { ante: str, cons: str, delay: u64 },
+}
+
+@derive(Eq, Show)
+pub struct SvaProperty {
+    name: str,
+    kind: PropKind,
+    disable_sig: str = "",     // `disable iff (disable_sig)` (active-high abort)
+    disable_active_low: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Obligation {
+    prop_idx: u64,
+    due_cycle: u64,
+}
+
+@derive(Eq, Show)
+pub struct SvaFailure {
+    prop_name: str,
+    cycle: u64,
+    msg: str,
+}
+
+pub struct SvaEngine {
+    props: Vec<SvaProperty>,
+    pending: Vec<Obligation>,
+    failures: Vec<SvaFailure>,
+    passed: u64,
+    failed: u64,
+    vacuous: u64,
+}
+
+pub fn SvaEngine.new() -> SvaEngine {
+    SvaEngine {
+        props: [],
+        pending: [],
+        failures: [],
+        passed: 0,
+        failed: 0,
+        vacuous: 0,
+    }
+}
+
+pub fn SvaEngine.add(mut eng: SvaEngine, move prop: SvaProperty) {
+    eng.props.push(move prop)
+}
+
+priv fn is_disabled(prop: SvaProperty, vals: Map<str, u64>) -> bool {
+    if prop.disable_sig == "" { return false }
+    let v = (vals.lookup(prop.disable_sig) ?? 0) != 0
+    if prop.disable_active_low { !v } else { v }
+}
+
+/// Samples all registered concurrent properties on one clock edge.
+pub fn SvaEngine.step(mut eng: SvaEngine, cycle: u64, sample: Map<str, u64>) {
+    // 1. Check in-flight delayed obligations due on this cycle
+    let still_pending: Vec<Obligation> = []
+    for ob in eng.pending {
+        let p = eng.props[ob.prop_idx]
+        if is_disabled(p, sample) {
+            eng.vacuous += 1
+            continue
+        }
+        if ob.due_cycle == cycle {
+            let cons_sig = match p.kind {
+                .ImpliesNext { cons, .. } => cons.clone(),
+                .ImpliesDelay { cons, .. } => cons.clone(),
+                _ => "",
+            }
+            if (sample.lookup(cons_sig) ?? 0) != 0 {
+                eng.passed += 1
+            } else {
+                eng.failed += 1
+                eng.failures.push(SvaFailure {
+                    prop_name: p.name.clone(),
+                    cycle,
+                    msg: "consequent '$cons_sig' failed at cycle $cycle",
+                })
+            }
+        } else {
+            still_pending.push(ob)
+        }
+    }
+    eng.pending = move still_pending
+
+    // 2. Evaluate antecedents & immediate temporal properties
+    for idx in 0..eng.props.len() {
+        let p = eng.props[idx]
+        if is_disabled(p, sample) {
+            eng.vacuous += 1
+            continue
+        }
+        match p.kind {
+            .Always { sig } => {
+                if (sample.lookup(sig) ?? 0) != 0 { eng.passed += 1 }
+                else {
+                    eng.failed += 1
+                    eng.failures.push(SvaFailure {
+                        prop_name: p.name.clone(),
+                        cycle,
+                        msg: "always '$sig' violated at cycle $cycle",
+                    })
+                }
+            },
+            .Never { sig } => {
+                if (sample.lookup(sig) ?? 0) == 0 { eng.passed += 1 }
+                else {
+                    eng.failed += 1
+                    eng.failures.push(SvaFailure {
+                        prop_name: p.name.clone(),
+                        cycle,
+                        msg: "never '$sig' violated at cycle $cycle",
+                    })
+                }
+            },
+            .ImpliesSame { ante, cons } => {
+                if (sample.lookup(ante) ?? 0) != 0 {
+                    if (sample.lookup(cons) ?? 0) != 0 { eng.passed += 1 }
+                    else {
+                        eng.failed += 1
+                        eng.failures.push(SvaFailure {
+                            prop_name: p.name.clone(),
+                            cycle,
+                            msg: "'$ante |-> $cons' failed at cycle $cycle",
+                        })
+                    }
+                } else { eng.vacuous += 1 }
+            },
+            .ImpliesNext { ante, .. } => {
+                if (sample.lookup(ante) ?? 0) != 0 {
+                    eng.pending.push(Obligation { prop_idx: idx, due_cycle: cycle + 1 })
+                } else { eng.vacuous += 1 }
+            },
+            .ImpliesDelay { ante, delay, .. } => {
+                if (sample.lookup(ante) ?? 0) != 0 {
+                    if delay == 0 {
+                        eng.passed += 1
+                    } else {
+                        eng.pending.push(Obligation { prop_idx: idx, due_cycle: cycle + delay })
+                    }
+                } else { eng.vacuous += 1 }
+            },
+        }
+    }
+}
+
+pub fn SvaEngine.summary(eng: SvaEngine) -> str {
+    let out = "SVA: passed=${eng.passed} failed=${eng.failed} vacuous=${eng.vacuous} pending=${eng.pending.len()}\n"
+    for f in eng.failures {
+        out.push("  [SVA FAIL] ${f.prop_name} @ cycle ${f.cycle}: ${f.msg}\n")
+    }
+    move out
+}

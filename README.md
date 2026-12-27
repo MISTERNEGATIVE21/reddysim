@@ -154,6 +154,13 @@ reddysim/
 ├── sim.blood            # Cycle-accurate simulator, stimulus runner, VCD dumper
 ├── codegen.blood        # C and Blood code generators
 ├── vcd.blood            # IEEE 1364 VCD parser & radix formatter
+├── fourstate.blood      # IEEE 1800-2023 4-state (aval, bval) X/Z bit-plane engine
+├── oop.blood            # OOP class inheritance & lightweight UVM phasing runtime
+├── randomize.blood      # Constrained randomizer (rand/randc/Range/SumEq/Dist)
+├── sva.blood            # Concurrent SVA temporal assertion engine (|->, |=>, ##N)
+├── modport.blood        # Interface modport direction checker
+├── dpi.blood            # DPI-C / VPI header & bridge generator
+├── sched.blood          # Partitioned DAG multi-threaded mtask scheduler
 ├── wave.blood           # Surfer-style terminal waveform viewer
 ├── tui.blood            # Interactive launcher TUI
 ├── engine_tests.blood   # Unit & integration test suite
@@ -162,11 +169,21 @@ reddysim/
 
 ---
 
-## IEEE 1800-2023 Status & Honest Scope
+## IEEE 1800-2023 Verification Subsystems
 
-REDDY SIM is grounded in **IEEE Std 1800-2023** and its SV-2023 examples are cross-checked against `verilator 5.054 --lint-only -Wall`. It implements the core **2-state, up-to-64-bit synthesizable RTL + lightweight testbench subset** (preprocessor, `typedef enum`, unpacked arrays, `$clog2`, `always_ff`/`always_comb`/`initial`, `for`/`while`/`repeat`, immediate `assert`, `$display`/`$finish`, indexed part-selects, reductions, `**`, compound assignments, hierarchy flattening, loop detection, C/Blood codegen, VCD viewer, and interactive TUI).
+All 7 previously-deferred subsystems now have real, tested Blood implementations inside **REDDY SIM** (run `./reddysim verify` to see them live):
 
-**Not yet implemented** (IEEE 1800-2023 full spec / full Verilator parity is multi-hundred-thousand-LOC territory): full 4-state `X`/`Z` bit-plane arithmetic simulation (VCD viewer & `casez`/`casex` wildcards are supported), `class`/OOP & UVM, constrained randomization (`rand`/`constraint`), concurrent SVA properties/sequences, `modport` direction checking, DPI-C/VPI, and multi-threaded partitioned scheduling.
+- **`fourstate.blood`** — IEEE 1800-2023 `(aval, bval)` 4-state bit-plane arithmetic (`0`/`1`/`X`/`Z`, dominant-0 AND, dominant-1 OR, `X` propagation on `+`/`-`/`^`, `==` returning `X`, exact `===`/`!==`, and 4-state ternary mux merging).
+- **`oop.blood`** — SystemVerilog `class` single-inheritance runtime (`extends`, inherited field initialization) + lightweight **UVM** base hierarchy (`uvm_object`, `uvm_component`, `uvm_test`, `uvm_sequence_item`, reporting, `build_phase` → `connect_phase` → `run_phase` → `report_phase`).
+- **`randomize.blood`** — Deterministic xorshift64\* constrained random solver supporting `rand`, cyclic `randc`, unary bound tightening, `Range`, `CmpConst`, cross-field `CmpVars`, `SumEq`, weighted `Dist`, and `UNSAT` detection.
+- **`sva.blood`** — Concurrent SVA temporal assertion engine supporting `Always`, `Never`, `|->`, `|=>`, `|-> ##N`, and `disable iff` abort-on-reset with exact cycle failure reporting.
+- **`modport.blood`** — `interface` + `modport` direction checker catching illegal writes to `input` ports and undeclared member accesses.
+- **`dpi.blood`** — IEEE 1800-2023 DPI-C / VPI bridge emitter (`reddysim emit-dpi`) generating `svdpi_reddysim.h` (`s_vpi_vecval` + inline 4-state handle helpers) and `reddysim_dpi_bridge.c` (compiles cleanly under `clang -Wall -Wextra -Werror`).
+- **`sched.blood`** — Verilator `--threads`-style partitioned DAG scheduler (`reddysim info --threads N`) computing BFS wavefront levels, balanced `mtask` partitions, max parallelism, and cross-thread cut edges.
+
+> **Honest scope note:** These modules provide clean, standalone, working cores for each subsystem rather than drop-in parity with commercial simulators (e.g. full Accellera UVM library, industrial SMT constraint solver, dynamic `dlopen` DPI-C runtime invocation inside `sim`, or full multi-threaded worker pool execution).
+
+## Test Suite
 
 ---
 

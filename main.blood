@@ -17,11 +17,14 @@ priv fn usage() -> str {
       wave        Open built-in Surfer-style waveform viewer (.vcd or .v files)
       emit-c      Generate Verilator-style V<top>.h + V<top>.c + V<top>_main.c
       emit-blood  Generate pure Blood V<top>.blood simulation model
+      emit-dpi    Generate IEEE 1800-2023 DPI-C / VPI bridge (svdpi_reddysim.h + bridge C)
+      verify      Run built-in IEEE 1800-2023 subsystem diagnostics (4-state, OOP/UVM, rand, SVA, modport)
       compile     Generate C model and compile to a native executable via clang
 
     Options:
       -I DIR            Add include directory for `include directives (repeatable)
       -D NAME[=VAL]     Define preprocessor macro (repeatable)
+      --threads N       Partition DAG across N worker threads in `info` (mtask schedule)
       --top NAME        Explicit top module name
       --cycles N        Number of clock cycles for sim/compile (default: 16)
       --clk NAME        Clock signal name (default: auto-detect)
@@ -44,6 +47,7 @@ pub struct Opts {
     include_dirs: Vec<str> = [],
     defines: Vec<(str, str)> = [],
     cycles: u64 = 16,
+    threads: u64 = 1,
     clk: str = "",
     rst: str = "",
     vcd: str = "",
@@ -76,6 +80,11 @@ priv fn parse_opts(args: Vec<str>) -> Opts fails { reddysim.ast.Diag } {
         }
         else if a.starts_with("-D") && a.len() > 2 { o.defines.push(parse_define_flag(a[2..a.len()].clone())) }
         else if a == "--top" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --top value") }; o.top = args[i].clone() }
+        else if a == "--threads" {
+            i += 1
+            if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --threads value") }
+            o.threads = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => { fail reddysim.ast.diag_err(0, 0, "invalid --threads number") } }
+        }
         else if a == "--cycles" {
             i += 1
             if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --cycles value") }
@@ -127,6 +136,84 @@ priv fn load_design(opts: Opts) -> reddysim.elab.FlatDesign needs { std.sys.Fs }
     let (ast, parse_diags) = reddysim.parser.parse_sources(sources)
     for dg in move parse_diags { all_diags.push(move dg) }
     reddysim.elab.elaborate(move ast, opts.top, move all_diags)
+}
+
+priv fn run_builtin_verify() -> str {
+    let out = "=== REDDY SIM IEEE 1800-2023 Subsystem Verification ===\n"
+    // 1. 4-state X/Z bit-plane engine
+    let a = reddysim.fourstate.from_bin_str("10XZ")
+    let b = reddysim.fourstate.from_bin_str("0011")
+    let and_r = reddysim.fourstate.to_bin_str(reddysim.fourstate.fs_and(a, b))
+    let or_r = reddysim.fourstate.to_bin_str(reddysim.fourstate.fs_or(a, b))
+    let add_r = reddysim.fourstate.to_bin_str(reddysim.fourstate.fs_add(a, b))
+    let eq_xz = reddysim.fourstate.has_xz(reddysim.fourstate.fs_eq(a, a))
+    let ceq = reddysim.fourstate.fs_case_neq(a, reddysim.fourstate.from_bin_str("10XX"))
+    let mux_r = reddysim.fourstate.to_bin_str(reddysim.fourstate.fs_mux(reddysim.fourstate.unknown(1), reddysim.fourstate.from_bin_str("1010"), reddysim.fourstate.from_bin_str("1001")))
+    out.push("[4-STATE]  AND=$and_r OR=$or_r ADD=$add_r EQ_X=$eq_xz !===$ceq MUX=$mux_r\n")
+
+    // 2. OOP / UVM runtime
+    let rt = reddysim.oop.ClassRuntime.new()
+    rt.register_class(reddysim.oop.ClassDef {
+        name: "demo_pkt", parent: "uvm_sequence_item",
+        fields: [reddysim.oop.ClassField { name: "addr", width: 8, is_rand: true, default_val: 0x42 }],
+    })
+    rt.register_class(reddysim.oop.ClassDef { name: "demo_test", parent: "uvm_test" })
+    let sub_ok = rt.is_subclass("demo_pkt", "uvm_object")
+    if rt.new_object("demo_pkt") is .Some(pid) {
+        let _ = rt.set_field(pid, "addr", 0xAB)
+        let av = rt.get_field(pid, "addr") ?? 0
+        out.push("[OOP/UVM]  subclass=$sub_ok demo_pkt.addr=$av\n")
+    }
+    if rt.new_object("demo_test") is .Some(tid) {
+        out.push(rt.run_uvm_phases(tid))
+    }
+
+    // 3. Constrained randomization solver
+    let rng = reddysim.randomize.Randomizer.new(2023)
+    let rvars: Vec<reddysim.randomize.RandVar> = [
+        reddysim.randomize.RandVar { name: "x", width: 4 },
+        reddysim.randomize.RandVar { name: "y", width: 4 },
+    ]
+    let rcons: Vec<reddysim.randomize.Constraint> = [
+        .Range { field: "x", lo: 2, hi: 6 },
+        .CmpVars { lhs: "x", op: .Lt, rhs: "y" },
+        .SumEq { fields: ["x", "y"], total: 10 },
+    ]
+    if rng.solve(mut rvars, rcons, 1024) is .Some(sol) {
+        let xv = sol.lookup("x") ?? 0
+        let yv = sol.lookup("y") ?? 0
+        out.push("[RAND]     x=$xv y=$yv (sum=${xv + yv}, x<y)\n")
+    }
+
+    // 4. Concurrent SVA engine
+    let sva_eng = reddysim.sva.SvaEngine.new()
+    sva_eng.add(reddysim.sva.SvaProperty {
+        name: "req_ack",
+        kind: .ImpliesNext { ante: "req", cons: "ack" },
+    })
+    let sv0: Map<str, u64> = Map.new()
+    sv0.insert("req", 1); sv0.insert("ack", 0)
+    sva_eng.step(0, sv0)
+    let sv1: Map<str, u64> = Map.new()
+    sv1.insert("req", 0); sv1.insert("ack", 1)
+    sva_eng.step(1, sv1)
+    out.push("[SVA]      ${sva_eng.summary()}")
+
+    // 5. Modport direction checker
+    let iface = reddysim.modport.InterfaceDef {
+        name: "bus",
+        signals: [("req", 1), ("ack", 1)],
+        modports: [reddysim.modport.ModportDef {
+            name: "master",
+            ports: [
+                reddysim.modport.ModportPort { name: "req", dir: .Output },
+                reddysim.modport.ModportPort { name: "ack", dir: .Input },
+            ],
+        }],
+    }
+    let mp_errs = reddysim.modport.check_modport_access(iface, "master", ["ack"], ["ack"], 1)
+    out.push("[MODPORT]  illegal input-drive caught: ${mp_errs.len()} error(s)\n")
+    move out
 }
 
 priv fn load_mem_tasks(mut st: reddysim.sim.SimState, design: reddysim.elab.FlatDesign, id: u64, base_dir: str) needs { std.sys.Fs, std.sys.Stdio } {
@@ -206,6 +293,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return 0
         }
         try { std.sys.Stdio.write_out(usage())? } catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
+    }
+    if opts.cmd == "verify" {
+        let out = run_builtin_verify()
+        try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => { return 1 } }
         return 0
     }
     if opts.files.len() == 0 {
@@ -320,8 +412,35 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
 
     if opts.cmd == "info" {
-        try { std.sys.Stdio.write_out(format_info(design))? }
+        let info_s = format_info(design)
+        if opts.threads > 1 {
+            let sched = reddysim.sched.build_mt_schedule(design, opts.threads)
+            info_s.push(reddysim.sched.format_schedule(sched))
+        }
+        try { std.sys.Stdio.write_out(info_s)? }
         catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
+    }
+
+    if opts.cmd == "emit-dpi" {
+        let out_dir = if opts.out != "" { opts.out.clone() } else { "obj_dpi" }
+        let reg = reddysim.dpi.DpiRegistry.new()
+        reg.register(reddysim.dpi.DpiDecl {
+            name: "${design.top_name}_step",
+            c_name: "dpi_${design.top_name}_step",
+            ret_type: "int",
+            args: [reddysim.dpi.DpiArg { name: "cycle", c_type: "uint32_t" }],
+        })
+        let hdr = reddysim.dpi.emit_svdpi_header(reg)
+        let br = reddysim.dpi.emit_dpi_bridge_c(reg)
+        try {
+            std.sys.Fs.make_dir_all(out_dir)?
+            std.sys.write_text(std.path.join(out_dir, "svdpi_reddysim.h"), hdr)?
+            std.sys.write_text(std.path.join(out_dir, "reddysim_dpi_bridge.c"), br)?
+            std.sys.Stdio.write_out("emitted $out_dir/svdpi_reddysim.h, $out_dir/reddysim_dpi_bridge.c\n")?
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: write failed: $path"); return 1 },
+        }
         return 0
     }
 

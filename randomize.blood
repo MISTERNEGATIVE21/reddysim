@@ -1,0 +1,195 @@
+namespace reddysim.randomize
+
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+@derive(Eq, Show)
+pub struct RandVar {
+    name: str,
+    width: u64,
+    is_cyclic: bool = false, // `randc`
+    seen: Vec<u64> = [],
+}
+
+@derive(Eq, Show)
+pub enum Constraint {
+    Range { field: str, lo: u64, hi: u64 },
+    CmpConst { field: str, op: CmpOp, val: u64 },
+    CmpVars { lhs: str, op: CmpOp, rhs: str },
+    SumEq { fields: Vec<str>, total: u64 },
+    Dist { field: str, entries: Vec<(u64, u64)> }, // (value, weight)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Randomizer {
+    state: u64, // xorshift64* PRNG state
+}
+
+pub fn Randomizer.new(seed: u64) -> Randomizer {
+    Randomizer { state: if seed == 0 { 0x9E3779B97F4A7C15u64 } else { seed } }
+}
+
+@overflow(wrap)
+pub fn Randomizer.next_u64(mut rng: Randomizer) -> u64 {
+    let x = rng.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    rng.state = x
+    x * 0x2545F4914F6CDD1Du64
+}
+
+priv fn eval_cmp(a: u64, op: CmpOp, b: u64) -> bool {
+    match op {
+        .Eq => a == b,
+        .Neq => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+    }
+}
+
+priv fn pick_weighted(mut rng: Randomizer, entries: [(u64, u64)]) -> u64 {
+    let total: u64 = 0
+    for e in entries { total += e.1 }
+    if total == 0 { return 0 }
+    let target = rng.next_u64() % total
+    let acc: u64 = 0
+    for e in entries {
+        acc += e.1
+        if target < acc { return e.0 }
+    }
+    entries[0].0
+}
+
+priv fn satisfies_all(vals: Map<str, u64>, constraints: [Constraint]) -> bool {
+    for c in constraints {
+        match c {
+            .Range { field, lo, hi } => {
+                let v = vals.lookup(field) ?? 0
+                if v < lo || v > hi { return false }
+            },
+            .CmpConst { field, op, val } => {
+                let v = vals.lookup(field) ?? 0
+                if !eval_cmp(v, op, val) { return false }
+            },
+            .CmpVars { lhs, op, rhs } => {
+                let a = vals.lookup(lhs) ?? 0
+                let b = vals.lookup(rhs) ?? 0
+                if !eval_cmp(a, op, b) { return false }
+            },
+            .SumEq { fields, total } => {
+                let sum: u64 = 0
+                for fn_ in fields { sum += vals.lookup(fn_) ?? 0 }
+                if sum != total { return false }
+            },
+            .Dist { field, entries } => {
+                let v = vals.lookup(field) ?? 0
+                let ok = for e in entries {
+                    if e.0 == v && e.1 > 0 { break true }
+                } else { false }
+                if !ok { return false }
+            },
+        }
+    }
+    true
+}
+
+/// Solves a set of `rand`/`randc` variables subject to IEEE 1800-2023 constraints
+/// using unary domain-tightening + weighted sampling + bounded backtracking search.
+pub fn Randomizer.solve(
+    mut rng: Randomizer,
+    mut vars: Vec<RandVar>,
+    constraints: [Constraint],
+    max_attempts: u64,
+) -> Option<Map<str, u64>> {
+    // Phase 1: Tighten [lo, hi] bounds for each variable from unary constraints
+    let los: Vec<u64> = []
+    let his: Vec<u64> = []
+    for v in vars {
+        let lo: u64 = 0
+        let hi = reddysim.ast.mask_bits(~0u64, v.width)
+        for c in constraints {
+            match c {
+                .Range { field, lo: rlo, hi: rhi } if field == v.name => {
+                    if rlo > lo { lo = rlo }
+                    if rhi < hi { hi = rhi }
+                },
+                .CmpConst { field, op, val } if field == v.name => {
+                    match op {
+                        .Eq => { if val > lo { lo = val }; if val < hi { hi = val } },
+                        .Ge => { if val > lo { lo = val } },
+                        .Gt => { if val + 1 > lo { lo = val + 1 } },
+                        .Le => { if val < hi { hi = val } },
+                        .Lt => { if val > 0 && (val - 1) < hi { hi = val - 1 } },
+                        .Neq => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        if lo > hi { return .None } // Unsatisfiable unary bounds
+        los.push(lo)
+        his.push(hi)
+    }
+
+    // Phase 2: Tightened sampling with `randc` cyclic uniqueness enforcement
+    let attempts = if max_attempts == 0 { 4096 } else { max_attempts }
+    for _ in 0..attempts {
+        let candidate: Map<str, u64> = Map.new()
+        let cyclic_ok = for i in 0..vars.len() {
+            let v_name = vars[i].name.clone()
+            let v_cyclic = vars[i].is_cyclic
+            let lo = los[i]
+            let hi = his[i]
+            let span = (hi - lo) + 1
+
+            let dist_opt: Option<u64> = .None
+            for c in constraints {
+                match c {
+                    .Dist { field, entries } if field == v_name => {
+                        dist_opt = .Some(pick_weighted(mut rng, entries))
+                        break
+                    },
+                    _ => {},
+                }
+            }
+
+            let val = match dist_opt {
+                .Some(dv) => dv,
+                .None => {
+                    if span == 0 { lo } else { lo + (rng.next_u64() % span) }
+                },
+            }
+
+            if v_cyclic {
+                if vars[i].seen.len() >= span {
+                    vars[i].seen.clear()
+                }
+                let already = for s in vars[i].seen {
+                    if s == val { break true }
+                } else { false }
+                if already { break false }
+            }
+            candidate.insert(v_name, val)
+        } else { true }
+        if cyclic_ok && satisfies_all(candidate, constraints) {
+            for i in 0..vars.len() {
+                if vars[i].is_cyclic {
+                    let chosen = candidate.lookup(vars[i].name) ?? 0
+                    vars[i].seen.push(chosen)
+                }
+            }
+            return .Some(move candidate)
+        }
+    }
+    .None
+}

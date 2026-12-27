@@ -1,0 +1,76 @@
+namespace reddysim.modport
+
+@derive(Copy, Eq, Show)
+pub enum MpDir {
+    Input,
+    Output,
+    Inout,
+}
+
+@derive(Eq, Show)
+pub struct ModportPort {
+    name: str,
+    dir: MpDir,
+}
+
+@derive(Eq, Show)
+pub struct ModportDef {
+    name: str,
+    ports: Vec<ModportPort>,
+}
+
+@derive(Eq, Show)
+pub struct InterfaceDef {
+    name: str,
+    signals: Vec<(str, u64)>, // (name, width)
+    modports: Vec<ModportDef>,
+}
+
+/// Checks a module's signal reads and writes against a declared `interface.modport`.
+/// Reports IEEE 1800-2023 Clause 25 errors for:
+///   - driving an `input` modport signal
+///   - accessing an undeclared modport member
+pub fn check_modport_access(
+    iface: InterfaceDef,
+    modport_name: str,
+    reads: [str],
+    writes: [str],
+    line: u64,
+) -> Vec<reddysim.ast.Diag> {
+    let diags: Vec<reddysim.ast.Diag> = []
+    let found_mp: Option<ModportDef> = .None
+    for mp in iface.modports {
+        if mp.name == modport_name {
+            found_mp = .Some(mp.clone())
+            break
+        }
+    }
+    let Some(mp) = found_mp else {
+        diags.push(reddysim.ast.diag_err(line, 0, "modport '$modport_name' not found in interface '${iface.name}'"))
+        return move diags
+    }
+
+    let dir_map: Map<str, MpDir> = Map.new()
+    for p in mp.ports {
+        dir_map.insert(p.name.clone(), p.dir)
+    }
+
+    for r in reads {
+        if !dir_map.contains(r) {
+            diags.push(reddysim.ast.diag_err(line, 0, "signal '$r' is not accessible via modport '${iface.name}.$modport_name'"))
+        }
+    }
+    for w in writes {
+        match dir_map.lookup(w) {
+            .None => {
+                diags.push(reddysim.ast.diag_err(line, 0, "signal '$w' is not accessible via modport '${iface.name}.$modport_name'"))
+            },
+            .Some(d) => {
+                if d is .Input {
+                    diags.push(reddysim.ast.diag_err(line, 0, "cannot drive 'input' signal '$w' through modport '${iface.name}.$modport_name'"))
+                }
+            },
+        }
+    }
+    move diags
+}

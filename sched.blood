@@ -1,0 +1,188 @@
+namespace reddysim.sched
+
+/// One wavefront-scheduled macro-task (Verilator `--threads` style `mtask`).
+@derive(Eq, Show)
+pub struct MTask {
+    id: u64,
+    thread_id: u64,
+    level: u64,
+    nodes: Vec<u64>,
+}
+
+@derive(Eq, Show)
+pub struct MtSchedule {
+    num_threads: u64,
+    total_nodes: u64,
+    num_levels: u64,
+    max_parallelism: u64,
+    cut_edges: u64,
+    mtasks: Vec<MTask>,
+}
+
+/// Builds a multi-threaded partitioned DAG schedule from a `FlatDesign`.
+/// 1. Levelizes combinational nodes via longest-path DAG depth (wavefronts).
+/// 2. Partitions each wavefront evenly across `num_threads` independent `mtask`s.
+/// 3. Counts cross-thread cut edges to quantify communication overhead.
+pub fn build_mt_schedule(design: reddysim.elab.FlatDesign, num_threads: u64) -> MtSchedule {
+    let threads = if num_threads == 0 { 1 } else { num_threads }
+    let n = design.comb_order.len()
+    if n == 0 {
+        return MtSchedule {
+            num_threads: threads,
+            total_nodes: 0,
+            num_levels: 0,
+            max_parallelism: 0,
+            cut_edges: 0,
+            mtasks: [],
+        }
+    }
+
+    // Map each signal name -> list of comb_order positions that write it
+    let writer_pos: Map<str, Vec<u64>> = Map.new()
+    for pos in 0..n {
+        let written = comb_item_writes(design, design.comb_order[pos])
+        for sig in written {
+            let list = writer_pos.lookup(sig) ?? []
+            list.push(pos)
+            writer_pos.insert(sig.clone(), move list)
+        }
+    }
+
+    // Compute wavefront level = 1 + max(level(dep))
+    let levels: Vec<u64> = Vec.filled(n, 0u64)
+    let deps_list: Vec<Vec<u64>> = []
+    let max_level: u64 = 0
+    for pos in 0..n {
+        let reads = comb_item_reads(design, design.comb_order[pos])
+        let my_deps: Vec<u64> = []
+        let my_lvl: u64 = 0
+        for sig in reads {
+            if writer_pos.get_view(sig) is .Some(ws) {
+                for wpos in ws {
+                    if wpos < pos {
+                        my_deps.push(wpos)
+                        if levels[wpos] + 1 > my_lvl {
+                            my_lvl = levels[wpos] + 1
+                        }
+                    }
+                }
+            }
+        }
+        levels[pos] = my_lvl
+        if my_lvl > max_level { max_level = my_lvl }
+        deps_list.push(move my_deps)
+    }
+
+    let num_levels = max_level + 1
+    let max_par: u64 = 0
+    let mtasks: Vec<MTask> = []
+    let thread_of: Vec<u64> = Vec.filled(n, 0u64)
+    let next_mtask_id: u64 = 0
+
+    for lvl in 0..num_levels {
+        let wave: Vec<u64> = []
+        for pos in 0..n {
+            if levels[pos] == lvl { wave.push(pos) }
+        }
+        if wave.len() > max_par { max_par = wave.len() }
+        // Partition independent nodes in this wavefront across threads
+        let active_t = if wave.len() < threads { wave.len() } else { threads }
+        for tid in 0..active_t {
+            let bucket: Vec<u64> = []
+            let wi = tid
+            while wi < wave.len() {
+                let node = wave[wi]
+                bucket.push(node)
+                thread_of[node] = tid
+                wi += active_t
+            }
+            if bucket.len() > 0 {
+                mtasks.push(MTask { id: next_mtask_id, thread_id: tid, level: lvl, nodes: bucket })
+                next_mtask_id += 1
+            }
+        }
+    }
+
+    // Count cross-thread cut edges
+    let cuts: u64 = 0
+    for pos in 0..n {
+        for dep in deps_list[pos] {
+            if thread_of[dep] != thread_of[pos] {
+                cuts += 1
+            }
+        }
+    }
+
+    MtSchedule {
+        num_threads: threads,
+        total_nodes: n,
+        num_levels,
+        max_parallelism: max_par,
+        cut_edges: cuts,
+        mtasks,
+    }
+}
+
+priv fn collect_reads_names(design: reddysim.elab.FlatDesign, id: u64, mut out: Vec<str>) {
+    match design.exprs[id] {
+        .Ident(name) => out.push(name.clone()),
+        .BitSelect { name, idx } => { out.push(name.clone()); collect_reads_names(design, idx, mut out) },
+        .PartSelect { name, .. } => out.push(name.clone()),
+        .IndexedPartSelect { name, base, .. } => { out.push(name.clone()); collect_reads_names(design, base, mut out) },
+        .Unary { rhs, .. } => collect_reads_names(design, rhs, mut out),
+        .Binary { lhs, rhs, .. } => { collect_reads_names(design, lhs, mut out); collect_reads_names(design, rhs, mut out) },
+        .Ternary { cond, then_e, else_e } => {
+            collect_reads_names(design, cond, mut out)
+            collect_reads_names(design, then_e, mut out)
+            collect_reads_names(design, else_e, mut out)
+        },
+        .Concat(items) => { for it in items { collect_reads_names(design, it, mut out) } },
+        .Repeat { elem, .. } => collect_reads_names(design, elem, mut out),
+        .SysCall { args, .. } | .FuncCall { args, .. } => { for a in args { collect_reads_names(design, a, mut out) } },
+        _ => {},
+    }
+}
+
+priv fn collect_stmt_rw_names(design: reddysim.elab.FlatDesign, id: u64, mut reads: Vec<str>, mut writes: Vec<str>) {
+    match design.stmts[id] {
+        .Block(items) => { for it in items { collect_stmt_rw_names(design, it, mut reads, mut writes) } },
+        .Assign { lhs, rhs, .. } => { writes.push(lhs.name.clone()); collect_reads_names(design, rhs, mut reads) },
+        .If { cond, then_s, else_s, has_else, .. } => {
+            collect_reads_names(design, cond, mut reads)
+            collect_stmt_rw_names(design, then_s, mut reads, mut writes)
+            if has_else { collect_stmt_rw_names(design, else_s, mut reads, mut writes) }
+        },
+        .Case { expr, arms, .. } => {
+            collect_reads_names(design, expr, mut reads)
+            for arm in arms {
+                for m in arm.matches { collect_reads_names(design, m, mut reads) }
+                collect_stmt_rw_names(design, arm.body, mut reads, mut writes)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn comb_item_reads(design: reddysim.elab.FlatDesign, item: reddysim.elab.CombItemRef) -> Vec<str> {
+    let r: Vec<str> = []
+    let w: Vec<str> = []
+    match item {
+        .Assign(idx) => collect_reads_names(design, design.assigns[idx].rhs, mut r),
+        .CombBlock(idx) => collect_stmt_rw_names(design, design.comb_blocks[idx].body, mut r, mut w),
+    }
+    move r
+}
+
+priv fn comb_item_writes(design: reddysim.elab.FlatDesign, item: reddysim.elab.CombItemRef) -> Vec<str> {
+    let r: Vec<str> = []
+    let w: Vec<str> = []
+    match item {
+        .Assign(idx) => w.push(design.assigns[idx].lhs.name.clone()),
+        .CombBlock(idx) => collect_stmt_rw_names(design, design.comb_blocks[idx].body, mut r, mut w),
+    }
+    move w
+}
+
+pub fn format_schedule(sched: MtSchedule) -> str {
+    "MT Schedule: threads=${sched.num_threads}, nodes=${sched.total_nodes}, levels=${sched.num_levels}, max_parallelism=${sched.max_parallelism}, mtasks=${sched.mtasks.len()}, cut_edges=${sched.cut_edges}\n"
+}

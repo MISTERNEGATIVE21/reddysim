@@ -1,0 +1,170 @@
+namespace reddysim.oop
+
+@derive(Eq, Show)
+pub struct ClassField {
+    name: str,
+    width: u64,
+    is_rand: bool = false,
+    is_randc: bool = false,
+    default_val: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct ClassDef {
+    name: str,
+    parent: str = "",
+    fields: Vec<ClassField> = [],
+    methods: Vec<str> = [],
+    constraints: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct ObjectInst {
+    id: u64,
+    class_name: str,
+    fields: Map<str, u64>,
+    str_fields: Map<str, str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UvmSeverity {
+    Info,
+    Warning,
+    Error,
+    Fatal,
+}
+
+@derive(Eq, Show)
+pub struct UvmReport {
+    severity: UvmSeverity,
+    tag: str,
+    msg: str,
+}
+
+pub struct ClassRuntime {
+    classes: Map<str, ClassDef>,
+    objects: Vec<ObjectInst>,
+    reports: Vec<UvmReport>,
+    uvm_errors: u64,
+    uvm_fatals: u64,
+}
+
+pub fn ClassRuntime.new() -> ClassRuntime {
+    let rt = ClassRuntime {
+        classes: Map.new(),
+        objects: [],
+        reports: [],
+        uvm_errors: 0,
+        uvm_fatals: 0,
+    }
+    // Pre-register lightweight IEEE 1800 / UVM base hierarchy
+    rt.register_class(ClassDef { name: "uvm_object", methods: ["new", "get_name", "sprint"] })
+    rt.register_class(ClassDef { name: "uvm_component", parent: "uvm_object", methods: ["build_phase", "connect_phase", "run_phase", "report_phase"] })
+    rt.register_class(ClassDef { name: "uvm_env", parent: "uvm_component" })
+    rt.register_class(ClassDef { name: "uvm_agent", parent: "uvm_component" })
+    rt.register_class(ClassDef { name: "uvm_driver", parent: "uvm_component" })
+    rt.register_class(ClassDef { name: "uvm_monitor", parent: "uvm_component" })
+    rt.register_class(ClassDef { name: "uvm_scoreboard", parent: "uvm_component" })
+    rt.register_class(ClassDef { name: "uvm_test", parent: "uvm_component" })
+    rt.register_class(ClassDef { name: "uvm_sequence_item", parent: "uvm_object" })
+    move rt
+}
+
+pub fn ClassRuntime.register_class(mut rt: ClassRuntime, move def: ClassDef) {
+    rt.classes.insert(def.name.clone(), move def)
+}
+
+/// Checks single inheritance chain: `sub extends ... extends base`.
+pub fn ClassRuntime.is_subclass(rt: ClassRuntime, sub: str, base: str) -> bool {
+    let cur = sub.clone()
+    for _depth in 0..32 {
+        if cur == base { return true }
+        let next_parent = match rt.classes.get_view(cur) {
+            .Some(cd) => cd.parent.clone(),
+            .None => { return false },
+        }
+        if next_parent == "" { return false }
+        cur = next_parent
+    }
+    false
+}
+
+/// Instantiates a class, initializing inherited parent fields in base->derived order.
+pub fn ClassRuntime.new_object(mut rt: ClassRuntime, class_name: str) -> Option<u64> {
+    if !rt.classes.contains(class_name) { return .None }
+    let chain: Vec<str> = []
+    let cur = class_name.clone()
+    for _d in 0..32 {
+        chain.push(cur.clone())
+        let p = match rt.classes.get_view(cur) {
+            .Some(cd) => cd.parent.clone(),
+            .None => "",
+        }
+        if p == "" { break }
+        cur = p
+    }
+    let fields: Map<str, u64> = Map.new()
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        if rt.classes.get_view(chain[i]) is .Some(cd) {
+            for f in cd.fields {
+                fields.insert(f.name.clone(), f.default_val)
+            }
+        }
+    }
+    let id = rt.objects.len()
+    rt.objects.push(ObjectInst {
+        id,
+        class_name: class_name.clone(),
+        fields,
+        str_fields: Map.new(),
+    })
+    .Some(id)
+}
+
+pub fn ClassRuntime.set_field(mut rt: ClassRuntime, obj_id: u64, name: str, val: u64) -> bool {
+    if obj_id >= rt.objects.len() { return false }
+    rt.objects[obj_id].fields.insert(name.clone(), val)
+    true
+}
+
+pub fn ClassRuntime.get_field(rt: ClassRuntime, obj_id: u64, name: str) -> Option<u64> {
+    if obj_id >= rt.objects.len() { return .None }
+    rt.objects[obj_id].fields.lookup(name)
+}
+
+pub fn ClassRuntime.uvm_report(mut rt: ClassRuntime, sev: UvmSeverity, move tag: str, move msg: str) {
+    match sev {
+        .Error => { rt.uvm_errors += 1 },
+        .Fatal => { rt.uvm_fatals += 1 },
+        _ => {},
+    }
+    rt.reports.push(UvmReport { severity: sev, tag, msg })
+}
+
+pub fn ClassRuntime.run_uvm_phases(mut rt: ClassRuntime, test_obj_id: u64) -> str {
+    let cls = if test_obj_id < rt.objects.len() { rt.objects[test_obj_id].class_name.clone() } else { "unknown" }
+    let phases: Vec<str> = ["build_phase", "connect_phase", "run_phase", "report_phase"]
+    let log = ""
+    for ph in phases {
+        rt.uvm_report(.Info, "PHASING", "$cls::$ph")
+        log.push("[UVM_INFO] $cls::$ph\n")
+    }
+    log.push("UVM Summary: errors=${rt.uvm_errors} fatals=${rt.uvm_fatals}\n")
+    move log
+}
+
+pub fn format_reports(rt: ClassRuntime) -> str {
+    let out = ""
+    for r in rt.reports {
+        let sev_s = match r.severity {
+            .Info => "UVM_INFO",
+            .Warning => "UVM_WARNING",
+            .Error => "UVM_ERROR",
+            .Fatal => "UVM_FATAL",
+        }
+        out.push("[$sev_s] [${r.tag}] ${r.msg}\n")
+    }
+    move out
+}
