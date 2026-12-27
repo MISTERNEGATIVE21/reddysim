@@ -28,3 +28,13 @@ target_link_libraries(reddysim-gui PRIVATE
     Qt6::QuickControls2
     Qt6::Svg
 )
+
+include(GNUInstallDirs)
+install(TARGETS reddysim-gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../share/reddysim.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../assets/reddysim.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../assets/reddysim-icon.png
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/256x256/apps
+        RENAME reddysim.png)

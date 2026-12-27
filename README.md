@@ -40,25 +40,50 @@
 
 ## Quick Start
 
-Requires [Blood](https://github.com/anomalyco/blood) (`0.0.24`+) and Clang 16+.
+### Binary Installation (Linux x86_64 — recommended)
+
+Install both the standalone `reddysim` CLI/TUI binary (only depends on `libc`) and the `reddysim-gui` Qt 6 Quick IDE (requires Qt 6 runtime: `qt6-base`, `qt6-declarative`, `qt6-svg` on Arch/Omarchy), desktop launcher, icons, and bundled examples into `~/.local`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MISTERNEGATIVE21/reddysim/main/install.sh | sh
+```
+
+Or download the release tarball from [Releases](https://github.com/MISTERNEGATIVE21/reddysim/releases) and run `./install.sh`:
+
+```sh
+# Custom prefix (e.g. /usr/local) or CLI-only without Qt 6
+./install.sh --prefix /usr/local
+./install.sh --no-gui
+
+# Uninstall cleanly
+./install.sh --uninstall
+```
+
+### Build from Source
+
+Requires [Blood](https://github.com/anomalyco/blood) (`0.0.24`+), Clang 16+, CMake, Ninja, and Qt 6 dev headers (for the GUI).
 
 ```sh
 git clone https://github.com/MISTERNEGATIVE21/reddysim.git
 cd reddysim
 blood test
+
+# Build & install both binaries + desktop entry + examples to ~/.local
+./install.sh --from-source
+
+# Or build locally without installing
 blood build reddysim.main -o ./reddysim
+cd gui && cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
-# Build & launch the native Qt 6 Quick desktop GUI
-cd gui
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-./build/reddysim-gui
+# Launch the IDE on any Verilog / VCD file
+reddysim-gui examples/fsm_moore1011.v
+reddysim-gui path/to/tb_spi_master.vcd
 
-# Or open any Verilog / VCD file directly in the GUI
-./build/reddysim-gui ../examples/fsm_moore1011.v
-./build/reddysim-gui path/to/tb_spi_master.vcd
+# Or run the terminal TUI from any folder
+reddysim
 
-# Or run the terminal TUI from the project root
-cd .. && ./reddysim
+# Package a prebuilt release tarball (dist/reddysim-v<ver>-linux-x86_64.tar.gz + SHA256SUMS)
+./scripts/package-release.sh
 ```
 
 <div align="center">

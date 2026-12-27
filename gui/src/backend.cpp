@@ -1,5 +1,6 @@
 #include "backend.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -11,10 +12,13 @@
 Backend::Backend(bool autoOpenDefault, QObject *parent) : QObject(parent) {
     loadTheme();
 
-    // Default to /home/mister/reddysim if running from elsewhere with examples
+    // Default to workspace examples, or bundled share/reddysim/examples when installed
     const QString cwd = QDir::currentPath();
+    const QString shareDir = QCoreApplication::applicationDirPath() + QStringLiteral("/../share/reddysim");
     if (QDir(cwd + QStringLiteral("/examples")).exists()) {
         m_workspaceDir = cwd;
+    } else if (QDir(shareDir + QStringLiteral("/examples")).exists()) {
+        m_workspaceDir = QDir(shareDir).absolutePath();
     } else if (QDir(QStringLiteral("/home/mister/reddysim/examples")).exists()) {
         m_workspaceDir = QStringLiteral("/home/mister/reddysim");
     } else {
@@ -210,14 +214,19 @@ void Backend::generateExpectFile() {
 }
 
 QString Backend::findReddysimBinary() const {
+    const QString siblingBin = QCoreApplication::applicationDirPath() + QStringLiteral("/reddysim");
+    if (QFileInfo::exists(siblingBin))
+        return siblingBin;
+    const QString onPath = QStandardPaths::findExecutable(QStringLiteral("reddysim"));
+    if (!onPath.isEmpty())
+        return onPath;
     const QString homeBin = QDir::homePath() + QStringLiteral("/.local/bin/reddysim");
     if (QFileInfo::exists(homeBin))
         return homeBin;
     const QString projBin = QStringLiteral("/home/mister/reddysim/reddysim");
     if (QFileInfo::exists(projBin))
         return projBin;
-    const QString onPath = QStandardPaths::findExecutable(QStringLiteral("reddysim"));
-    return onPath.isEmpty() ? QStringLiteral("reddysim") : onPath;
+    return QStringLiteral("reddysim");
 }
 
 QString Backend::findMatchingStim(const QString &vPath) const {

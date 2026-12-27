@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Name=REDDY SIM
+Comment=IEEE 1800-2023 SystemVerilog/Verilog Engine, Synthesizer & Waveform IDE
+Exec=reddysim-gui %F
+Terminal=false
+Type=Application
+Icon=reddysim
+StartupNotify=true
+StartupWMClass=reddysim
+Categories=Development;Electronics;Engineering;
+Keywords=verilog;systemverilog;rtl;waveform;vcd;eda;fpga;simulation;

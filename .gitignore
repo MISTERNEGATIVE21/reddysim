@@ -14,3 +14,4 @@ obj_bvl/
 *.vcd
 V*.blood
 gui/build/
+dist/
