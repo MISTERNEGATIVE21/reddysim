@@ -84,7 +84,129 @@ void Backend::loadTheme() {
     // Keep REDDY SIM's signature blood-red accent if theme doesn't define a strong red
     if (colors.contains(QStringLiteral("red")))
         m_accent = colors.value(QStringLiteral("red"));
+    if (m_highlighter)
+        m_highlighter->setLightTheme(m_isLight);
     emit themeChanged();
+}
+
+void Backend::attachHighlighter(QQuickTextDocument *doc) {
+    if (!doc || !doc->textDocument())
+        return;
+    if (m_highlighter) {
+        m_highlighter->setDocument(doc->textDocument());
+        m_highlighter->setLightTheme(m_isLight);
+        return;
+    }
+    m_highlighter = new SvHighlighter(doc->textDocument(), m_isLight);
+}
+
+int Backend::sourceLineCount() const {
+    if (m_sourceText.isEmpty())
+        return 1;
+    return static_cast<int>(m_sourceText.count(QLatin1Char('\n'))) + 1;
+}
+
+QString Backend::consoleHtml() const {
+    const QString baseCol = m_isLight ? QStringLiteral("#1e293b") : QStringLiteral("#e2e8f0");
+    const QString okCol = m_isLight ? QStringLiteral("#15803d") : QStringLiteral("#4ade80");
+    const QString errCol = m_isLight ? QStringLiteral("#b91c1c") : QStringLiteral("#f87171");
+    const QString warnCol = m_isLight ? QStringLiteral("#b45309") : QStringLiteral("#fbbf24");
+    const QString hdrCol = m_isLight ? QStringLiteral("#0369a1") : QStringLiteral("#67e8f9");
+    const QString synthCol = m_isLight ? QStringLiteral("#be185d") : QStringLiteral("#f9a8d4");
+
+    QString html = QStringLiteral("<pre style='margin:0; font-family:monospace; color:%1;'>").arg(baseCol);
+    const auto lines = m_consoleText.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        QString esc = line.toHtmlEscaped();
+        QString col = baseCol;
+        if (line.startsWith(QLatin1String("==="))) col = hdrCol;
+        else if (line.contains(QLatin1String("[PASS]")) || line.startsWith(QLatin1String("ok:")) || line.contains(QLatin1String("0 failed"))) col = okCol;
+        else if (line.contains(QLatin1String("[FAIL]")) || line.contains(QLatin1String("[ERROR]")) || line.contains(QLatin1String("ERROR")) || line.contains(QLatin1String("failed"))) col = errCol;
+        else if (line.contains(QLatin1String("[WARN")) || line.contains(QLatin1String("WARNING")) || line.contains(QLatin1String("Stuck/"))) col = warnCol;
+        else if (line.contains(QLatin1String("DFF")) || line.contains(QLatin1String("area"), Qt::CaseInsensitive) || line.contains(QLatin1String("MEM"))) col = synthCol;
+        html += QStringLiteral("<span style='color:%1;'>%2</span>\n").arg(col, esc);
+    }
+    html += QStringLiteral("</pre>");
+    return html;
+}
+
+void Backend::clearConsole() {
+    m_consoleText.clear();
+    m_hasMissingExpect = false;
+    emit consoleChanged();
+}
+
+void Backend::createNewFile(const QString &rawName, const QString &templateKind) {
+    QString name = rawName.trimmed();
+    if (name.isEmpty())
+        return;
+    if (!name.contains(QLatin1Char('.'))) {
+        if (templateKind == QLatin1String("v")) name += QStringLiteral(".v");
+        else if (templateKind == QLatin1String("stim")) name += QStringLiteral(".stim");
+        else if (templateKind == QLatin1String("expect")) name += QStringLiteral(".expect");
+        else name += QStringLiteral(".sv");
+    }
+    const QString fullPath = m_workspaceDir + QLatin1Char('/') + name;
+    QString modName = QFileInfo(name).completeBaseName().replace(QLatin1Char('-'), QLatin1Char('_'));
+    QString content;
+    if (templateKind == QLatin1String("stim")) {
+        content = QStringLiteral("// Stimulus script for %1\nset rst_n = 0\ntick 2\nset rst_n = 1\ntick 4\n").arg(modName);
+    } else if (templateKind == QLatin1String("expect")) {
+        content = QStringLiteral("// Waveform verification rules for %1\ntransitions clk >= 4\nnever_xz rst_n\n").arg(modName);
+    } else if (templateKind == QLatin1String("tb")) {
+        content = QStringLiteral("// Self-checking SystemVerilog-2023 testbench\nmodule %1;\n    int x;\n    initial begin\n        x = 42;\n        assert (x == 42);\n        $display(\"%1: x=%d\", x);\n        $finish;\n    end\nendmodule\n").arg(modName);
+    } else {
+        content = QStringLiteral("// SystemVerilog-2023 module: %1\nmodule %1 (\n    input  logic       clk,\n    input  logic       rst_n,\n    input  logic       en,\n    output logic [7:0] q\n);\n    always_ff @(posedge clk or negedge rst_n) begin\n        if (!rst_n)\n            q <= 8'd0;\n        else if (en)\n            q <= q + 8'd1;\n    end\nendmodule\n").arg(modName);
+    }
+    QSaveFile f(fullPath);
+    f.setDirectWriteFallback(false);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        m_statusText = QStringLiteral("Failed to create %1").arg(name);
+        emit statusChanged();
+        return;
+    }
+    f.write(content.toUtf8());
+    if (!f.commit()) {
+        m_statusText = QStringLiteral("Failed to commit %1").arg(name);
+        emit statusChanged();
+        return;
+    }
+    rescanFiles();
+    selectFile(fullPath);
+    setActiveTab(1);
+    m_statusText = QStringLiteral("Created %1").arg(name);
+    emit statusChanged();
+}
+
+void Backend::generateExpectFile() {
+    if (m_selectedPath.isEmpty())
+        return;
+    QFileInfo fi(m_selectedPath);
+    const QString expectPath = fi.path() + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral(".expect");
+    QString content = QStringLiteral("// Auto-generated waveform checks for %1\n").arg(fi.fileName());
+    if (!m_wave.traces.isEmpty()) {
+        for (const auto &sig : m_wave.traces) {
+            if (sig.name.contains(QLatin1String("clk"), Qt::CaseInsensitive))
+                content += QStringLiteral("transitions %1 >= 4\n").arg(sig.name);
+            else
+                content += QStringLiteral("never_xz %1\n").arg(sig.name);
+        }
+    } else {
+        content += QStringLiteral("transitions clk >= 4\nnever_xz rst_n\n");
+    }
+    QSaveFile f(expectPath);
+    f.setDirectWriteFallback(false);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text))
+        return;
+    f.write(content.toUtf8());
+    if (!f.commit())
+        return;
+    m_hasMissingExpect = false;
+    rescanFiles();
+    selectFile(expectPath);
+    setActiveTab(1);
+    m_statusText = QStringLiteral("Generated %1").arg(QFileInfo(expectPath).fileName());
+    emit statusChanged();
 }
 
 QString Backend::findReddysimBinary() const {
@@ -137,6 +259,7 @@ void Backend::rescanFiles() {
             if (suf == QLatin1String("v") || suf == QLatin1String("sv")) kind = QStringLiteral("rtl");
             else if (suf == QLatin1String("vcd")) kind = QStringLiteral("vcd");
             else if (suf == QLatin1String("stim")) kind = QStringLiteral("stim");
+            else if (suf == QLatin1String("expect")) kind = QStringLiteral("expect");
             else continue;
             QString lbl = prefix.isEmpty() ? fi.fileName() : (prefix + QLatin1Char('/') + fi.fileName());
             m_allFiles.append({fi.absoluteFilePath(), lbl, kind});
@@ -189,7 +312,7 @@ void Backend::rebuildFilteredFiles() {
     for (const auto &e : m_allFiles) {
         if (m_filterMode == QLatin1String("RTL") && e.kind != QLatin1String("rtl")) continue;
         if (m_filterMode == QLatin1String("VCD") && e.kind != QLatin1String("vcd")) continue;
-        if (m_filterMode == QLatin1String("STIM") && e.kind != QLatin1String("stim")) continue;
+        if (m_filterMode == QLatin1String("STIM") && e.kind != QLatin1String("stim") && e.kind != QLatin1String("expect")) continue;
         if (!needle.isEmpty() && !e.label.toLower().contains(needle)) continue;
         QVariantMap row;
         row.insert(QStringLiteral("path"), e.path);
@@ -278,10 +401,31 @@ void Backend::setActiveTab(int t) {
     emit tabChanged();
 }
 
+void Backend::setSplitView(bool s) {
+    if (m_splitView == s)
+        return;
+    m_splitView = s;
+    emit uiChanged();
+}
+
 void Backend::setShowShortcuts(bool s) {
     if (m_showShortcuts == s)
         return;
     m_showShortcuts = s;
+    emit uiChanged();
+}
+
+void Backend::setShowNewFile(bool s) {
+    if (m_showNewFile == s)
+        return;
+    m_showNewFile = s;
+    emit uiChanged();
+}
+
+void Backend::setShowOpenFolder(bool s) {
+    if (m_showOpenFolder == s)
+        return;
+    m_showOpenFolder = s;
     emit uiChanged();
 }
 
@@ -407,14 +551,16 @@ void Backend::runVerifyWave() {
     QFileInfo fi(m_selectedPath);
     QString expectPath = fi.path() + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral(".expect");
     if (!QFileInfo::exists(expectPath)) {
+        m_hasMissingExpect = true;
         m_consoleTitle = QStringLiteral("Verify Wave");
-        m_consoleText = QStringLiteral("No matching .expect file found:\n  %1\n\nCreate one with rules like:\n  transitions clk >= 10\n  never_xz det\n  eventually det == 1\n  range state in 0..4\n  at 60 expect det == 1\n").arg(expectPath);
+        m_consoleText = QStringLiteral("No matching .expect file found:\n  %1\n\nClick \"Generate .expect\" above, or create one with rules like:\n  transitions clk >= 10\n  never_xz det\n  eventually det == 1\n  range state in 0..4\n  at 60 expect det == 1\n").arg(expectPath);
         emit consoleChanged();
         m_statusText = QStringLiteral("Missing %1.expect").arg(fi.completeBaseName());
         emit statusChanged();
         setActiveTab(2);
         return;
     }
+    m_hasMissingExpect = false;
     QStringList args = {QStringLiteral("verify-wave"), m_selectedPath, QStringLiteral("--expect"), expectPath};
     const QString stim = findMatchingStim(m_selectedPath);
     if (!stim.isEmpty()) args << QStringLiteral("--stim") << stim;

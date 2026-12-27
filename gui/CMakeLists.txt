@@ -12,6 +12,8 @@ add_executable(reddysim-gui
     src/main.cpp
     src/vcd_parser.h
     src/vcd_parser.cpp
+    src/sv_highlighter.h
+    src/sv_highlighter.cpp
     src/backend.h
     src/backend.cpp
     src/resources.qrc

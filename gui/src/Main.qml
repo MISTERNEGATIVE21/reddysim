@@ -19,17 +19,31 @@ ApplicationWindow {
     Material.foreground: backend.fgColor
 
     // Keyboard shortcuts (disabled when typing in search/source editor)
-    property bool typingFocused: searchField.activeFocus || sigSearchField.activeFocus || sourceArea.activeFocus
+    property bool typingFocused: searchField.activeFocus || sigSearchField.activeFocus || sourceArea.activeFocus || newFileNameField.activeFocus || folderPathField.activeFocus
 
     Shortcut { sequence: "Ctrl+F"; onActivated: { if (backend.activeTab === 0) sigSearchField.forceActiveFocus(); else searchField.forceActiveFocus() } }
+    Shortcut { sequence: "Ctrl+N"; onActivated: backend.showNewFile = true }
+    Shortcut { sequence: "Ctrl+O"; onActivated: { folderPathField.text = backend.workspaceDir; backend.showOpenFolder = true } }
+    Shortcut { sequence: "Ctrl+Shift+B"; onActivated: backend.runSynth() }
+    Shortcut { sequence: "Ctrl+Shift+V"; onActivated: backend.runVerifyWave() }
     Shortcut { sequence: "Ctrl+S"; onActivated: backend.saveSource() }
     Shortcut { sequence: "Ctrl+R"; onActivated: backend.runWaveAction() }
     Shortcut { sequence: "Ctrl+L"; onActivated: backend.runLint() }
-    Shortcut { sequence: "Ctrl+1"; onActivated: backend.activeTab = 0 }
-    Shortcut { sequence: "Ctrl+2"; onActivated: backend.activeTab = 1 }
-    Shortcut { sequence: "Ctrl+3"; onActivated: backend.activeTab = 2 }
+    Shortcut { sequence: "Ctrl+1"; onActivated: { backend.splitView = false; backend.activeTab = 0 } }
+    Shortcut { sequence: "Ctrl+2"; onActivated: { backend.splitView = false; backend.activeTab = 1 } }
+    Shortcut { sequence: "Ctrl+3"; onActivated: { backend.splitView = false; backend.activeTab = 2 } }
+    Shortcut { sequence: "Ctrl+\\"; onActivated: backend.splitView = !backend.splitView }
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
-    Shortcut { sequence: "Escape"; onActivated: { if (backend.showShortcuts) backend.showShortcuts = false; else if (searchField.activeFocus) searchField.focus = false } }
+    Shortcut {
+        sequence: "Escape"
+        onActivated: {
+            if (backend.showNewFile) backend.showNewFile = false
+            else if (backend.showOpenFolder) backend.showOpenFolder = false
+            else if (backend.showShortcuts) backend.showShortcuts = false
+            else if (searchField.activeFocus) searchField.focus = false
+            else if (sigSearchField.activeFocus) sigSearchField.focus = false
+        }
+    }
     Shortcut { enabled: !win.typingFocused; sequence: "?"; onActivated: backend.showShortcuts = !backend.showShortcuts }
     Shortcut { enabled: !win.typingFocused; sequence: "f"; onActivated: backend.fitAll() }
     Shortcut { enabled: !win.typingFocused; sequence: "+"; onActivated: backend.zoomAt(0.7, 0.5) }
@@ -129,7 +143,7 @@ ApplicationWindow {
                     flat: true
                     enabled: !backend.busy && backend.selectedKind === "rtl"
                     onClicked: backend.runTestbench()
-                    contentItem: Text { text: parent.text; color: "#fde68a"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    contentItem: Text { text: "⚡ Run TB"; color: "#fde68a"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                 }
 
                 Button {
@@ -137,7 +151,7 @@ ApplicationWindow {
                     flat: true
                     enabled: !backend.busy && backend.selectedKind === "rtl"
                     onClicked: backend.runLint()
-                    contentItem: Text { text: parent.text; color: "#86efac"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    contentItem: Text { text: "✓ Lint"; color: "#86efac"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                 }
 
                 Button {
@@ -145,7 +159,7 @@ ApplicationWindow {
                     flat: true
                     enabled: !backend.busy && backend.selectedKind === "rtl"
                     onClicked: backend.runSynth()
-                    contentItem: Text { text: parent.text; color: "#f9a8d4"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    contentItem: Text { text: "Synth"; color: "#f9a8d4"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                 }
 
                 Button {
@@ -153,7 +167,7 @@ ApplicationWindow {
                     flat: true
                     enabled: !backend.busy && (backend.selectedKind === "rtl" || backend.selectedKind === "vcd")
                     onClicked: backend.runVerifyWave()
-                    contentItem: Text { text: parent.text; color: "#67e8f9"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    contentItem: Text { text: "Verify"; color: "#67e8f9"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                 }
 
                 Button {
@@ -161,7 +175,7 @@ ApplicationWindow {
                     flat: true
                     enabled: !backend.busy && backend.selectedKind === "rtl"
                     onClicked: backend.runInfo()
-                    contentItem: Text { text: parent.text; color: "#e2e8f0"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    contentItem: Text { text: "Info"; color: "#e2e8f0"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                 }
 
                 Button {
@@ -169,7 +183,7 @@ ApplicationWindow {
                     flat: true
                     enabled: !backend.busy && backend.selectedKind === "rtl"
                     onClicked: backend.runEmitC()
-                    contentItem: Text { text: parent.text; color: "#bae6fd"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    contentItem: Text { text: "Emit C"; color: "#bae6fd"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                 }
 
                 Button {
@@ -177,12 +191,12 @@ ApplicationWindow {
                     flat: true
                     enabled: !backend.busy && backend.selectedKind === "rtl"
                     onClicked: backend.runEmitBlood()
-                    contentItem: Text { text: parent.text; color: "#fecaca"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    contentItem: Text { text: "Emit Blood"; color: "#fecaca"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                 }
 
                 Item { Layout.fillWidth: true }
 
-                // Workspace tabs
+                // Workspace tabs + Split View toggle
                 Rectangle {
                     color: "#55000000"
                     radius: 6
@@ -200,23 +214,51 @@ ApplicationWindow {
                                 required property int index
                                 required property string modelData
                                 radius: 5
-                                color: backend.activeTab === index ? backend.accentColor : "transparent"
+                                color: (!backend.splitView && backend.activeTab === index) ? backend.accentColor : "transparent"
                                 Layout.preferredHeight: 28
-                                Layout.preferredWidth: tabLbl.implicitWidth + 22
+                                Layout.preferredWidth: tabLbl.implicitWidth + 18
 
                                 Text {
                                     id: tabLbl
                                     anchors.centerIn: parent
                                     text: modelData + (index === 1 && backend.sourceDirty ? " ●" : "")
-                                    color: backend.activeTab === index ? "#ffffff" : "#cbd5e1"
+                                    color: (!backend.splitView && backend.activeTab === index) ? "#ffffff" : "#cbd5e1"
                                     font.pixelSize: 12
-                                    font.weight: backend.activeTab === index ? Font.Bold : Font.Normal
+                                    font.weight: (!backend.splitView && backend.activeTab === index) ? Font.Bold : Font.Normal
                                 }
                                 MouseArea {
                                     anchors.fill: parent
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: backend.activeTab = index
+                                    onClicked: { backend.splitView = false; backend.activeTab = index }
                                 }
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.preferredWidth: 1
+                            Layout.preferredHeight: 18
+                            color: "#44ffffff"
+                            Layout.leftMargin: 2
+                            Layout.rightMargin: 2
+                        }
+
+                        Rectangle {
+                            radius: 5
+                            color: backend.splitView ? backend.accentColor : "transparent"
+                            Layout.preferredHeight: 28
+                            Layout.preferredWidth: splitLbl.implicitWidth + 16
+                            Text {
+                                id: splitLbl
+                                anchors.centerIn: parent
+                                text: "Split"
+                                color: backend.splitView ? "#ffffff" : "#cbd5e1"
+                                font.pixelSize: 12
+                                font.weight: backend.splitView ? Font.Bold : Font.Normal
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: backend.splitView = !backend.splitView
                             }
                         }
                     }
@@ -267,7 +309,23 @@ ApplicationWindow {
                         }
                         Item { Layout.fillWidth: true }
                         ToolButton {
+                            text: "+"
+                            ToolTip.visible: hovered
+                            ToolTip.text: "New file (Ctrl+N)"
+                            onClicked: backend.showNewFile = true
+                            contentItem: Text { text: "+"; color: "#4ade80"; font.pixelSize: 16; font.weight: Font.Bold; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                        }
+                        ToolButton {
+                            text: "⌂"
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Switch folder (Ctrl+O)"
+                            onClicked: { folderPathField.text = backend.workspaceDir; backend.showOpenFolder = true }
+                            contentItem: Text { text: "⌂"; color: "#60a5fa"; font.pixelSize: 14; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                        }
+                        ToolButton {
                             text: "↻"
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Rescan folder"
                             onClicked: backend.rescanFiles()
                             contentItem: Text { text: "↻"; color: backend.fgColor; font.pixelSize: 14; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                         }
@@ -341,14 +399,16 @@ ApplicationWindow {
                                     radius: 3
                                     color: modelData.kind === "rtl" ? (backend.isLight ? "#dcfce7" : "#12321f")
                                          : (modelData.kind === "vcd" ? (backend.isLight ? "#dbeafe" : "#142740")
-                                         : (backend.isLight ? "#fef3c7" : "#3a2e10"))
+                                         : (modelData.kind === "expect" ? (backend.isLight ? "#cffafe" : "#12333b")
+                                         : (backend.isLight ? "#fef3c7" : "#3a2e10")))
                                     Text {
                                         anchors.centerIn: parent
-                                        text: modelData.kind === "rtl" ? "RTL" : (modelData.kind === "vcd" ? "VCD" : "STM")
+                                        text: modelData.kind === "rtl" ? "RTL" : (modelData.kind === "vcd" ? "VCD" : (modelData.kind === "expect" ? "EXP" : "STM"))
                                         font.pixelSize: 9
                                         font.weight: Font.Bold
                                         color: modelData.kind === "rtl" ? "#4ade80"
-                                             : (modelData.kind === "vcd" ? "#60a5fa" : "#fbbf24")
+                                             : (modelData.kind === "vcd" ? "#60a5fa"
+                                             : (modelData.kind === "expect" ? "#22d3ee" : "#fbbf24"))
                                     }
                                 }
 
@@ -379,14 +439,18 @@ ApplicationWindow {
                 }
             }
 
-            // Right Workspace Stack
-            StackLayout {
+            // Right Workspace Area (supports single tab or top/bottom Waves+Source split view)
+            ColumnLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                currentIndex: backend.activeTab
+                spacing: 0
 
                 // TAB 0: Interactive Surfer-Style Waveform Viewer
                 ColumnLayout {
+                    visible: backend.splitView || backend.activeTab === 0
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.preferredHeight: backend.splitView ? 1 : 0
                     spacing: 0
 
                     // Wave Sub-Toolbar
@@ -492,7 +556,7 @@ ApplicationWindow {
                                         Label { Layout.fillWidth: true; text: "Signal"; color: backend.mutedColor; font.pixelSize: 11; font.weight: Font.Bold }
                                         Label { Layout.preferredWidth: 28; text: "W"; color: backend.mutedColor; font.pixelSize: 11; horizontalAlignment: Text.AlignRight }
                                         Label { Layout.preferredWidth: 68; text: "Value"; color: backend.mutedColor; font.pixelSize: 11; horizontalAlignment: Text.AlignRight }
-                                        Label { Layout.preferredWidth: 32; text: "Rdx"; color: backend.mutedColor; font.pixelSize: 11; horizontalAlignment: Text.AlignCenter }
+                                        Label { Layout.preferredWidth: 32; text: "Rdx"; color: backend.mutedColor; font.pixelSize: 11; horizontalAlignment: Text.AlignHCenter }
                                     }
                                 }
 
@@ -590,8 +654,20 @@ ApplicationWindow {
                     }
                 }
 
-                // TAB 1: Source Code Editor
+                // Split divider when showing Waves + Source together
+                Rectangle {
+                    visible: backend.splitView
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 3
+                    color: backend.accentColor
+                }
+
+                // TAB 1: Source Code Editor with Line Numbers & SV-2023 Syntax Highlighting
                 ColumnLayout {
+                    visible: backend.splitView || backend.activeTab === 1
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.preferredHeight: backend.splitView ? 1 : 0
                     spacing: 0
                     Rectangle {
                         Layout.fillWidth: true
@@ -602,38 +678,106 @@ ApplicationWindow {
                             anchors.fill: parent
                             anchors.leftMargin: 12
                             anchors.rightMargin: 12
+                            spacing: 8
                             Label {
-                                text: backend.selectedLabel + (backend.sourceDirty ? "  (unsaved)" : "")
-                                color: backend.fgColor
+                                text: backend.selectedLabel + (backend.sourceDirty ? "  ● unsaved" : "")
+                                color: backend.sourceDirty ? "#fbbf24" : backend.fgColor
                                 font.family: "monospace"
                                 font.pixelSize: 12
                                 font.weight: Font.DemiBold
                             }
+                            Label {
+                                text: "·  " + backend.sourceLineCount + " lines"
+                                color: backend.mutedColor
+                                font.family: "monospace"
+                                font.pixelSize: 11
+                            }
                             Item { Layout.fillWidth: true }
                             Button { text: "Save (Ctrl+S)"; flat: true; enabled: backend.sourceDirty; onClicked: backend.saveSource() }
-                            Button { text: "Save & Wave (Ctrl+R)"; highlighted: true; onClicked: { backend.saveSource(); backend.runWaveAction() } }
+                            Button { text: "Synth"; flat: true; enabled: backend.selectedKind === "rtl"; onClicked: { backend.saveSource(); backend.runSynth() } }
+                            Button { text: "Save && Wave (Ctrl+R)"; highlighted: true; onClicked: { backend.saveSource(); backend.runWaveAction() } }
                         }
                     }
-                    ScrollView {
+                    Flickable {
+                        id: srcFlick
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        TextArea {
-                            id: sourceArea
-                            text: backend.sourceText
-                            onTextChanged: { if (text !== backend.sourceText) backend.sourceText = text }
-                            font.family: "monospace"
-                            font.pixelSize: 13
-                            color: backend.fgColor
-                            background: Rectangle { color: backend.isLight ? "#ffffff" : "#0e0f14" }
-                            wrapMode: TextEdit.NoWrap
-                            selectByMouse: true
-                            padding: 14
+                        contentWidth: Math.max(width, sourceArea.implicitWidth + 56)
+                        contentHeight: Math.max(height, sourceArea.implicitHeight + 28)
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                        ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                        Rectangle {
+                            width: srcFlick.contentWidth
+                            height: srcFlick.contentHeight
+                            color: backend.isLight ? "#ffffff" : "#0e0f14"
+
+                            // Keep gutter line spacing exact with the TextArea font metrics
+                            FontMetrics {
+                                id: srcMetrics
+                                font: sourceArea.font
+                            }
+
+                            // Line numbers gutter
+                            Rectangle {
+                                id: gutter
+                                x: 0
+                                y: 0
+                                width: 48
+                                height: parent.height
+                                color: backend.isLight ? "#f1f5f9" : "#14131a"
+                                Rectangle { anchors.right: parent.right; width: 1; height: parent.height; color: backend.borderColor }
+                                Text {
+                                    anchors.top: parent.top
+                                    anchors.topMargin: 14
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 10
+                                    font.family: "monospace"
+                                    font.pixelSize: 13
+                                    lineHeightMode: Text.FixedHeight
+                                    lineHeight: srcMetrics.lineSpacing
+                                    color: backend.mutedColor
+                                    horizontalAlignment: Text.AlignRight
+                                    text: {
+                                        let s = ""
+                                        const n = Math.min(backend.sourceLineCount, 5000)
+                                        for (let i = 1; i <= n; ++i) s += (i > 1 ? "\n" : "") + i
+                                        return s
+                                    }
+                                }
+                            }
+
+                            TextArea {
+                                id: sourceArea
+                                x: 48
+                                y: 0
+                                width: parent.width - 48
+                                height: parent.height
+                                text: backend.sourceText
+                                onTextChanged: { if (text !== backend.sourceText) backend.sourceText = text }
+                                font.family: "monospace"
+                                font.pixelSize: 13
+                                color: backend.fgColor
+                                background: Item {}
+                                wrapMode: TextEdit.NoWrap
+                                selectByMouse: true
+                                leftPadding: 14
+                                rightPadding: 14
+                                topPadding: 14
+                                bottomPadding: 14
+                                Component.onCompleted: backend.attachHighlighter(sourceArea.textDocument)
+                            }
                         }
                     }
                 }
 
-                // TAB 2: Console / Output Log
+                // TAB 2: Color-Coded Console / Output Log
                 ColumnLayout {
+                    visible: !backend.splitView && backend.activeTab === 2
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
                     spacing: 0
                     Rectangle {
                         Layout.fillWidth: true
@@ -643,7 +787,21 @@ ApplicationWindow {
                         RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            spacing: 8
                             Label { text: backend.consoleTitle; color: backend.fgColor; font.pixelSize: 12; font.weight: Font.Bold }
+                            Item { Layout.fillWidth: true }
+                            Button {
+                                visible: backend.hasMissingExpect
+                                text: "Generate .expect"
+                                highlighted: true
+                                onClicked: backend.generateExpectFile()
+                            }
+                            Button {
+                                text: "Clear"
+                                flat: true
+                                onClicked: backend.clearConsole()
+                            }
                         }
                     }
                     ScrollView {
@@ -651,7 +809,8 @@ ApplicationWindow {
                         Layout.fillHeight: true
                         TextArea {
                             readOnly: true
-                            text: backend.consoleText
+                            textFormat: TextEdit.RichText
+                            text: backend.consoleHtml
                             font.family: "monospace"
                             font.pixelSize: 13
                             color: backend.fgColor
@@ -709,6 +868,101 @@ ApplicationWindow {
         }
     }
 
+    // New File Modal Dialog
+    Popup {
+        visible: backend.showNewFile
+        anchors.centerIn: parent
+        width: 400
+        modal: true
+        focus: true
+        padding: 18
+        onClosed: backend.showNewFile = false
+
+        background: Rectangle {
+            color: backend.panelColor
+            border.color: backend.accentColor
+            border.width: 2
+            radius: 10
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 12
+            Label { text: "Create New File"; font.pixelSize: 15; font.weight: Font.Bold; color: backend.fgColor }
+            TextField {
+                id: newFileNameField
+                Layout.fillWidth: true
+                placeholderText: "e.g. my_module.sv"
+                onAccepted: {
+                    if (text.trim().length > 0) {
+                        backend.createNewFile(text, newFileKindBox.currentText)
+                        text = ""
+                        backend.showNewFile = false
+                    }
+                }
+            }
+            ComboBox {
+                id: newFileKindBox
+                Layout.fillWidth: true
+                model: ["sv", "tb", "stim", "expect"]
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Button { text: "Cancel"; flat: true; onClicked: backend.showNewFile = false }
+                Button {
+                    text: "Create"
+                    highlighted: true
+                    onClicked: {
+                        backend.createNewFile(newFileNameField.text, newFileKindBox.currentText)
+                        newFileNameField.text = ""
+                        backend.showNewFile = false
+                    }
+                }
+            }
+        }
+    }
+
+    // Open Folder / Switch Workspace Modal Dialog
+    Popup {
+        visible: backend.showOpenFolder
+        anchors.centerIn: parent
+        width: 460
+        modal: true
+        focus: true
+        padding: 18
+        onClosed: backend.showOpenFolder = false
+
+        background: Rectangle {
+            color: backend.panelColor
+            border.color: backend.accentColor
+            border.width: 2
+            radius: 10
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 12
+            Label { text: "Switch Workspace Folder"; font.pixelSize: 15; font.weight: Font.Bold; color: backend.fgColor }
+            TextField {
+                id: folderPathField
+                Layout.fillWidth: true
+                placeholderText: "/home/mister/reddysim"
+                onAccepted: {
+                    backend.openWorkspace(text)
+                    backend.showOpenFolder = false
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Button { text: "reddysim"; flat: true; onClicked: folderPathField.text = "/home/mister/reddysim" }
+                Button { text: "Verilog Labs"; flat: true; onClicked: folderPathField.text = "/home/mister/Downloads/Verilog_labs" }
+                Item { Layout.fillWidth: true }
+                Button { text: "Open"; highlighted: true; onClicked: { backend.openWorkspace(folderPathField.text); backend.showOpenFolder = false } }
+            }
+        }
+    }
+
     // Keyboard Shortcuts Modal Overlay
     Popup {
         visible: backend.showShortcuts
@@ -736,10 +990,16 @@ ApplicationWindow {
                 rowSpacing: 6
                 Repeater {
                     model: [
+                        ["Ctrl+N", "New file (SV / TB / Stim / Expect)"],
+                        ["Ctrl+O", "Switch workspace folder"],
                         ["Ctrl+R", "Simulate & open waveform"],
+                        ["Ctrl+Shift+B", "Synthesize RTL netlist & area"],
+                        ["Ctrl+Shift+V", "Verify waveform vs .expect"],
                         ["Ctrl+L", "Run lint"],
                         ["Ctrl+S", "Save source file"],
+                        ["Ctrl+F", "Filter signals / files"],
                         ["Ctrl+1 / 2 / 3", "Switch Waves / Source / Console"],
+                        ["Ctrl+\\", "Toggle Waves + Source split view"],
                         ["j / k", "Move signal (or file) selection"],
                         ["h / l", "Step waveform cursor"],
                         ["n / p", "Jump to next / previous edge"],

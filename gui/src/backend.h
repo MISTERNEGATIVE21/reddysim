@@ -1,10 +1,12 @@
 #pragma once
 
 #include "vcd_parser.h"
+#include "sv_highlighter.h"
 
 #include <QColor>
 #include <QObject>
 #include <QProcess>
+#include <QQuickTextDocument>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
@@ -25,9 +27,11 @@ class Backend : public QObject {
     // Source Editor
     Q_PROPERTY(QString sourceText READ sourceText WRITE setSourceText NOTIFY sourceChanged)
     Q_PROPERTY(bool sourceDirty READ sourceDirty NOTIFY sourceChanged)
+    Q_PROPERTY(int sourceLineCount READ sourceLineCount NOTIFY sourceChanged)
 
     // Console / Output
     Q_PROPERTY(QString consoleText READ consoleText NOTIFY consoleChanged)
+    Q_PROPERTY(QString consoleHtml READ consoleHtml NOTIFY consoleChanged)
     Q_PROPERTY(QString consoleTitle READ consoleTitle NOTIFY consoleChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
@@ -52,7 +56,11 @@ class Backend : public QObject {
 
     // UI Tab: 0 = Waves, 1 = Source, 2 = Console
     Q_PROPERTY(int activeTab READ activeTab WRITE setActiveTab NOTIFY tabChanged)
+    Q_PROPERTY(bool splitView READ splitView WRITE setSplitView NOTIFY uiChanged)
     Q_PROPERTY(bool showShortcuts READ showShortcuts WRITE setShowShortcuts NOTIFY uiChanged)
+    Q_PROPERTY(bool showNewFile READ showNewFile WRITE setShowNewFile NOTIFY uiChanged)
+    Q_PROPERTY(bool showOpenFolder READ showOpenFolder WRITE setShowOpenFolder NOTIFY uiChanged)
+    Q_PROPERTY(bool hasMissingExpect READ hasMissingExpect NOTIFY consoleChanged)
 
     // Theme (follows Omarchy colors.toml live with blood-red accent option)
     Q_PROPERTY(QString bgColor READ bgColor NOTIFY themeChanged)
@@ -80,8 +88,10 @@ public:
     QString sourceText() const { return m_sourceText; }
     void setSourceText(const QString &t);
     bool sourceDirty() const { return m_sourceDirty; }
+    int sourceLineCount() const;
 
     QString consoleText() const { return m_consoleText; }
+    QString consoleHtml() const;
     QString consoleTitle() const { return m_consoleTitle; }
     bool busy() const { return m_busy; }
     QString statusText() const { return m_statusText; }
@@ -107,8 +117,15 @@ public:
 
     int activeTab() const { return m_activeTab; }
     void setActiveTab(int t);
+    bool splitView() const { return m_splitView; }
+    void setSplitView(bool s);
     bool showShortcuts() const { return m_showShortcuts; }
     void setShowShortcuts(bool s);
+    bool showNewFile() const { return m_showNewFile; }
+    void setShowNewFile(bool s);
+    bool showOpenFolder() const { return m_showOpenFolder; }
+    void setShowOpenFolder(bool s);
+    bool hasMissingExpect() const { return m_hasMissingExpect; }
 
     QString bgColor() const { return m_bg; }
     QString panelColor() const { return m_panel; }
@@ -127,6 +144,10 @@ public:
     Q_INVOKABLE void cycleFilter();
     Q_INVOKABLE void openWorkspace(const QString &dir);
     Q_INVOKABLE void saveSource();
+    Q_INVOKABLE void attachHighlighter(QQuickTextDocument *doc);
+    Q_INVOKABLE void createNewFile(const QString &name, const QString &templateKind);
+    Q_INVOKABLE void generateExpectFile();
+    Q_INVOKABLE void clearConsole();
 
     // Engine actions (async QProcess driving Blood `reddysim`)
     Q_INVOKABLE void runWaveAction();
@@ -213,7 +234,12 @@ private:
     int m_waveVersion = 0;
 
     int m_activeTab = 0;
+    bool m_splitView = false;
     bool m_showShortcuts = false;
+    bool m_showNewFile = false;
+    bool m_showOpenFolder = false;
+    bool m_hasMissingExpect = false;
+    SvHighlighter *m_highlighter = nullptr;
 
     QProcess *m_proc = nullptr;
     QString m_procTitle;

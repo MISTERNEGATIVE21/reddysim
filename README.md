@@ -12,11 +12,13 @@
 
 ## Features
 
-- **Native Desktop GUI (`reddysim-gui`, Qt 6 Quick)** — modern GPU-accelerated desktop app that drives the Blood `reddysim` engine directly and follows your live Omarchy theme:
-  - File Explorer sidebar with live search & `ALL` / `RTL` / `VCD` / `STIM` filter pills
+- **Native Desktop GUI / IDE (`reddysim-gui`, Qt 6 Quick)** — modern GPU-accelerated Verilog/SystemVerilog IDE that drives the Blood `reddysim` engine directly and follows your live Omarchy theme:
+  - File Explorer sidebar with live search, `ALL` / `RTL` / `VCD` / `STIM` filter pills, `RTL` / `VCD` / `STM` / `EXP` badges, **New File (`Ctrl+N`)** templates (`sv`, `tb`, `stim`, `expect`), and **Switch Workspace Folder (`Ctrl+O`)**
   - High-DPI interactive **Waveform Canvas** (wheel zoom at pointer, click-drag pan, click cursor, `Shift+Click` / right-click marker with live **`Δt`**, **`Ctrl+F` signal search/filter** for 440+ signal VCDs, per-signal radix toggle, edge jumping)
-  - Integrated **Source Editor** (`Ctrl+S` atomic save, `Save & Wave`) and **Console** output tab
-  - One-click toolbar actions: **▶ Wave**, **⚡ Run TB**, **✓ Lint**, **Synth**, **Verify**, **Info**, **Emit C**, **Emit Blood**
+  - Integrated **Source Editor** with **theme-aware SystemVerilog-2023 syntax highlighting** (`SvHighlighter`), **line-number gutter** synced to `FontMetrics`, `● unsaved` indicator, line count, atomic `QSaveFile` save (`Ctrl+S`), and `Save & Wave` (`Ctrl+R`)
+  - **Waves + Source Split View** (`Ctrl+\` or **Split** button) to edit RTL and inspect waveforms simultaneously
+  - **Color-coded RichText Console** with `Clear`, one-click **`Generate .expect`** helper when a verification spec is missing, and colored `[PASS]` / `[FAIL]` / `[WARN]` / `DFF` / `Est. area` / `MEM` output
+  - One-click toolbar actions: **▶ Wave**, **⚡ Run TB**, **✓ Lint** (`Ctrl+L`), **Synth** (`Ctrl+Shift+B`), **Verify** (`Ctrl+Shift+V`), **Info**, **Emit C**, **Emit Blood**
 - **Interactive launcher TUI (`reddysim` / `reddysim tui`)** — browse `.v`, `.sv`, `.vcd`, and `.stim` files, filter by type, run lint/info/sim/codegen with a single key, and jump straight into waveforms.
 - **Built-in Surfer-style waveform viewer (`reddysim wave`)** — zero-dependency terminal viewer using Blood's native `std.sys.Tty`.
   - Connected 1-bit digital traces (`▔`, `▁`, `╱`, `╲`, `┼`, `╳` for `X`/`Z`)
@@ -60,12 +62,29 @@ cd .. && ./reddysim
 ```
 
 <div align="center">
-<img src="assets/reddysim-gui.png" alt="REDDY SIM native Qt 6 Quick GUI rendering a 440-signal SPI master VCD" width="100%">
+<img src="assets/reddysim-gui.png" alt="REDDY SIM native Qt 6 Quick IDE in Split View showing waveforms and syntax-highlighted Verilog source" width="100%">
 </div>
 
 ---
 
-## Interactive TUI Controls
+## IDE & TUI Controls
+
+### Desktop IDE (`reddysim-gui`)
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+N` | New file modal (`sv` / `tb` / `stim` / `expect` template) |
+| `Ctrl+O` | Switch workspace folder |
+| `Ctrl+R` | Save & simulate waveform |
+| `Ctrl+Shift+B` | Synthesize RTL netlist & GE area report |
+| `Ctrl+Shift+V` | Verify waveform against `.expect` |
+| `Ctrl+L` | Run lint |
+| `Ctrl+S` | Save source file atomically |
+| `Ctrl+F` | Filter signals (Waves) or files (Source/Console) |
+| `Ctrl+1 / 2 / 3` | Switch **Waves** / **Source** / **Console** |
+| `Ctrl+\` | Toggle **Waves + Source** split view |
+| `j / k`, `h / l`, `n / p`, `r`, `m`, `f`, `+ / -` | Signal navigation, cursor step, edge jump, radix, marker `Δt`, fit, zoom |
+| `?` / `Ctrl+Q` | Shortcuts overlay / Quit |
 
 ### Launcher TUI (`./reddysim`)
 

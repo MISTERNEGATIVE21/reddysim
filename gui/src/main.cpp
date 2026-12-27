@@ -42,9 +42,37 @@ int main(int argc, char *argv[]) {
     // Support offscreen screenshot verification (for `omarchy agent look` / CI)
     const QString shotPath = qEnvironmentVariable("REDDYSIM_SCREENSHOT");
     if (!shotPath.isEmpty()) {
+        const QString action = qEnvironmentVariable("REDDYSIM_ACTION");
+        const QString tabEnv = qEnvironmentVariable("REDDYSIM_TAB");
+        const QString splitEnv = qEnvironmentVariable("REDDYSIM_SPLIT");
+        const QString dialogEnv = qEnvironmentVariable("REDDYSIM_DIALOG");
+        bool waitOk = false;
+        int waitMs = qEnvironmentVariableIntValue("REDDYSIM_WAIT_MS", &waitOk);
+        if (!waitOk || waitMs <= 0)
+            waitMs = 900;
+
+        QTimer::singleShot(150, &app, [&backend, action, tabEnv, splitEnv, dialogEnv]() {
+            if (action == QLatin1String("synth")) backend.runSynth();
+            else if (action == QLatin1String("lint")) backend.runLint();
+            else if (action == QLatin1String("verify")) backend.runVerifyWave();
+            else if (action == QLatin1String("tb")) backend.runTestbench();
+            else if (action == QLatin1String("info")) backend.runInfo();
+
+            if (!tabEnv.isEmpty()) {
+                bool ok = false;
+                int t = tabEnv.toInt(&ok);
+                if (ok) backend.setActiveTab(t);
+            }
+            if (splitEnv == QLatin1String("1"))
+                backend.setSplitView(true);
+            if (dialogEnv == QLatin1String("new")) backend.setShowNewFile(true);
+            else if (dialogEnv == QLatin1String("folder")) backend.setShowOpenFolder(true);
+            else if (dialogEnv == QLatin1String("keys")) backend.setShowShortcuts(true);
+        });
+
         auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
         if (win) {
-            QTimer::singleShot(900, &app, [win, shotPath, &app]() {
+            QTimer::singleShot(waitMs, &app, [win, shotPath, &app]() {
                 QImage img = win->grabWindow();
                 img.save(shotPath);
                 app.quit();
