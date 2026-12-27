@@ -1,0 +1,8 @@
+// Declarative waveform verification rules for examples/fsm_moore1011.v
+transitions clk >= 10
+never_xz det
+never_xz state
+eventually det == 1
+range state in 0..4
+at 60 expect det == 1
+at 90 expect det == 1

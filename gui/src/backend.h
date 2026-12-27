@@ -132,6 +132,8 @@ public:
     Q_INVOKABLE void runWaveAction();
     Q_INVOKABLE void runTestbench();
     Q_INVOKABLE void runLint();
+    Q_INVOKABLE void runSynth();
+    Q_INVOKABLE void runVerifyWave();
     Q_INVOKABLE void runInfo();
     Q_INVOKABLE void runSim();
     Q_INVOKABLE void runEmitC();

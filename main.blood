@@ -11,6 +11,8 @@ priv fn usage() -> str {
     Commands:
       tui         Open interactive file launcher & simulator TUI
       run         Execute SystemVerilog `initial` testbench ($$display, assert, $$finish)
+      synth       Synthesize RTL to gate/cell netlist (area GE, logic depth, DFFs, muxes)
+      verify-wave Verify a .vcd waveform (or .v sim) against declarative .expect rules
       lint        Parse, elaborate, detect undeclared nets & combinational loops
       info        Print flattened hierarchy, ports, signals, clocks, topo schedule
       sim         Run built-in cycle-accurate simulator (with optional VCD, --wave & stimulus)
@@ -35,6 +37,8 @@ priv fn usage() -> str {
       --no-color        Disable ANSI colors in waveform viewer
       --width N         Viewport width in columns for static waveform (default: 100)
       --stim FILE.stim  Run stimulus script (set/eval/tick/check/print)
+      --expect FILE     Declarative waveform expectation rules for verify-wave
+      --netlist FILE.v  Write synthesized structural Verilog netlist (synth)
       -o PATH           Output directory (emit-c) or file (emit-blood, compile)
       -h, --help        Show this help
     """
@@ -52,6 +56,8 @@ pub struct Opts {
     rst: str = "",
     vcd: str = "",
     stim: str = "",
+    expect_path: str = "",
+    netlist_path: str = "",
     out: str = "",
     show_wave: bool = false,
     static_wave: bool = false,
@@ -102,6 +108,8 @@ priv fn parse_opts(args: Vec<str>) -> Opts fails { reddysim.ast.Diag } {
             o.width = std.num.parse_u64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => { fail reddysim.ast.diag_err(0, 0, "invalid --width number") } }
         }
         else if a == "--stim" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --stim value") }; o.stim = args[i].clone() }
+        else if a == "--expect" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --expect value") }; o.expect_path = args[i].clone() }
+        else if a == "--netlist" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing --netlist value") }; o.netlist_path = args[i].clone() }
         else if a == "-o" { i += 1; if i >= args.len() { fail reddysim.ast.diag_err(0, 0, "missing -o value") }; o.out = args[i].clone() }
         else if o.cmd == "" { o.cmd = a.clone() }
         else { o.files.push(a.clone()) }
@@ -305,6 +313,58 @@ pub fn main() -> u8 needs { std.sys.Host } {
         return 2
     }
 
+    if opts.cmd == "verify-wave" {
+        if opts.expect_path == "" {
+            std.sys.Stdio.eprintln("reddysim: verify-wave requires --expect <rules.expect>")
+            return 2
+        }
+        let spec_text = try { std.sys.Fs.read_text(opts.expect_path)? } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: cannot read expect file $path"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("reddysim: expect file is not valid UTF-8"); return 1 },
+        }
+        let first = opts.files[0]
+        let wdata = if first.ends_with(".vcd") {
+            let vt = try { std.sys.Fs.read_text(first)? } catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: cannot read VCD $path"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("reddysim: VCD is not valid UTF-8"); return 1 },
+            }
+            reddysim.vcd.parse_vcd(vt, first.clone())
+        } else {
+            let design = try { load_design(opts)? } catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: cannot read $path"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("reddysim: input is not valid UTF-8"); return 1 },
+            }
+            print_diags(design)
+            if design.has_errors() { return 1 }
+            let clk = if opts.clk != "" { opts.clk.clone() } else if design.clocks.len() > 0 { design.clocks[0].clone() } else { "" }
+            let rst = if opts.rst != "" { opts.rst.clone() } else if design.sig_id("rst_n") is .Some(_) { "rst_n" } else { "" }
+            let st = reddysim.sim.SimState.new(design, true)
+            if opts.stim != "" {
+                let sc = try { std.sys.Fs.read_text(opts.stim)? } catch {
+                    std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: cannot read stimulus $path"); return 1 },
+                    std.Malformed { .. } => { std.sys.Stdio.eprintln("reddysim: invalid UTF-8 in stimulus"); return 1 },
+                }
+                let _ = reddysim.sim.run_stimulus(mut st, design, sc, clk)
+            } else {
+                if rst != "" { st.set(design, rst, 0) }
+                if clk != "" {
+                    for cyc in 0..opts.cycles {
+                        if rst != "" && cyc == 2 { st.set(design, rst, 1) }
+                        st.tick(design, clk)
+                    }
+                } else {
+                    st.eval(design)
+                    st.dump_vcd(design)
+                }
+            }
+            reddysim.vcd.parse_vcd(st.vcd_buf, design.top_name.clone())
+        }
+        let vr = reddysim.tbverify.verify_waveform(wdata, spec_text)
+        let out_s = reddysim.tbverify.format_verify_report(vr)
+        try { std.sys.Stdio.write_out(out_s)? } catch { std.sys.IoError { .. } => { return 1 } }
+        return if vr.failed == 0 { 0 } else { 1 }
+    }
+
     if opts.cmd == "wave" {
         let first = opts.files[0]
         let use_color = !opts.no_color
@@ -403,6 +463,20 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
         try { std.sys.Stdio.write_out(out_text)? } catch { std.sys.IoError { .. } => { return 1 } }
         return if st.asserts_fail > 0 { 1 } else { st.exit_code }
+    }
+
+    if opts.cmd == "synth" {
+        let rep = reddysim.synth.synthesize(design)
+        let out_s = reddysim.synth.format_report(rep)
+        if opts.netlist_path != "" {
+            let nl = reddysim.synth.emit_netlist_verilog(design, rep)
+            try { std.sys.write_text(opts.netlist_path, nl)? } catch {
+                std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("reddysim: netlist write failed: $path"); return 1 },
+            }
+            out_s.push("\nNetlist written: ${opts.netlist_path}\n")
+        }
+        try { std.sys.Stdio.write_out(out_s)? } catch { std.sys.IoError { .. } => { return 1 } }
+        return 0
     }
 
     if opts.cmd == "lint" {

@@ -1,0 +1,398 @@
+namespace reddysim.synth
+
+@derive(Copy, Eq, Show)
+pub enum CellKind {
+    Buf,
+    Const,
+    Not,
+    And,
+    Or,
+    Xor,
+    Xnor,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Cmp,
+    Mux,
+    Dff,
+    Latch,
+    Mem,
+}
+
+pub fn CellKind.name(k: CellKind) -> str {
+    match k {
+        .Buf => "BUF",
+        .Const => "CONST",
+        .Not => "NOT",
+        .And => "AND",
+        .Or => "OR",
+        .Xor => "XOR",
+        .Xnor => "XNOR",
+        .Shl => "SHL",
+        .Shr => "SHR",
+        .Add => "ADD",
+        .Sub => "SUB",
+        .Mul => "MUL",
+        .Div => "DIV",
+        .Mod => "MOD",
+        .Cmp => "CMP",
+        .Mux => "MUX",
+        .Dff => "DFF",
+        .Latch => "LATCH",
+        .Mem => "MEM",
+    }
+}
+
+/// Approximate 2-input NAND gate equivalents (GE) per cell bit for area estimation.
+pub fn CellKind.ge_cost(k: CellKind, width: u64) -> u64 {
+    let w = if width == 0 { 1 } else { width }
+    match k {
+        .Buf | .Const => 0,
+        .Not => w,
+        .And | .Or => (w * 2),
+        .Xor | .Xnor => (w * 3),
+        .Shl | .Shr => (w * 2),
+        .Add | .Sub => (w * 6),
+        .Mul => (w * w * 3),
+        .Div | .Mod => (w * w * 5),
+        .Cmp => (w * 4),
+        .Mux => (w * 3),
+        .Dff => (w * 6),
+        .Latch => (w * 4),
+        .Mem => (w * 8),
+    }
+}
+
+@derive(Eq, Show)
+pub struct SynthCell {
+    id: u64,
+    kind: CellKind,
+    width: u64,
+    dst: str,
+    inputs: Vec<str>,
+    level: u64,
+}
+
+@derive(Eq, Show)
+pub struct SynthReport {
+    top_name: str,
+    total_cells: u64,
+    folded_constants: u64,
+    dff_count: u64,
+    dff_bits: u64,
+    latch_count: u64,
+    mux_count: u64,
+    arith_count: u64,
+    logic_count: u64,
+    mem_blocks: u64,
+    mem_bits: u64,
+    total_ge: u64,
+    logic_depth: u64,
+    cells: Vec<SynthCell>,
+}
+
+priv fn synth_expr(
+    design: reddysim.elab.FlatDesign,
+    id: u64,
+    dst_hint: str,
+    depth: u64,
+    mut cells: Vec<SynthCell>,
+    mut folded: u64,
+    mut inputs_acc: Vec<str>,
+) -> (str, u64) {
+    match design.exprs[id] {
+        .Num(lit) => {
+            let s = ""
+            std.text.push_u64(mut s, lit.value)
+            inputs_acc.push(s.clone())
+            (s, depth)
+        },
+        .Ident(name) => {
+            inputs_acc.push(name.clone())
+            (name.clone(), depth)
+        },
+        .BitSelect { name, idx } => {
+            let _ = synth_expr(design, idx, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+            inputs_acc.push(name.clone())
+            (name.clone(), depth + 1)
+        },
+        .PartSelect { name, .. } | .IndexedPartSelect { name, .. } => {
+            inputs_acc.push(name.clone())
+            (name.clone(), depth + 1)
+        },
+        .Unary { op, rhs } => {
+            let (rs, rd) = synth_expr(design, rhs, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+            let w = reddysim.sim.expr_width(design, id)
+            let kind: CellKind = match op {
+                .BitNot | .LogNot => .Not,
+                .RedAnd | .RedNand => .And,
+                .RedOr | .RedNor => .Or,
+                .RedXor | .RedXnor => .Xor,
+                _ => .Buf,
+            }
+            if !(kind is .Buf) {
+                let cid = cells.len()
+                let out_name = "_n$cid"
+                cells.push(SynthCell { id: cid, kind, width: w, dst: out_name.clone(), inputs: [rs], level: rd + 1 })
+                (out_name, rd + 1)
+            } else {
+                (rs, rd)
+            }
+        },
+        .Binary { op, lhs, rhs } => {
+            let (ls, ld) = synth_expr(design, lhs, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+            let (rs, rd) = synth_expr(design, rhs, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+            let w = reddysim.sim.expr_width(design, id)
+            // Constant folding pass: both operands are numeric literals
+            if design.exprs[lhs] is .Num(_) && design.exprs[rhs] is .Num(_) {
+                folded += 1
+                let cid = cells.len()
+                let out_name = "_c$cid"
+                cells.push(SynthCell { id: cid, kind: .Const, width: w, dst: out_name.clone(), inputs: [ls, rs], level: depth })
+                return (out_name, depth)
+            }
+            // Algebraic identity simplifications (x & 0 -> 0, x | 0 -> x, x + 0 -> x)
+            if op is .Add | .Sub | .BitOr | .BitXor && rs == "0" {
+                folded += 1
+                return (ls, ld)
+            }
+            if op is .BitAnd && (rs == "0" || ls == "0") {
+                folded += 1
+                return ("0", depth)
+            }
+            let kind: CellKind = match op {
+                .Add => .Add,
+                .Sub => .Sub,
+                .Mul => .Mul,
+                .Div => .Div,
+                .Mod => .Mod,
+                .Pow => .Mul,
+                .BitAnd | .LogAnd => .And,
+                .BitOr | .LogOr => .Or,
+                .BitXor => .Xor,
+                .BitXnor => .Xnor,
+                .Shl | .Ashl => .Shl,
+                .Shr | .Ashr => .Shr,
+                .Eq | .Neq | .CaseEq | .CaseNeq | .Lt | .Le | .Gt | .Ge => .Cmp,
+            }
+            let lvl = (if ld >= rd { ld } else { rd }) + 1
+            let cid = cells.len()
+            let out_name = "_n$cid"
+            cells.push(SynthCell { id: cid, kind, width: w, dst: out_name.clone(), inputs: [ls, rs], level: lvl })
+            (out_name, lvl)
+        },
+        .Ternary { cond, then_e, else_e } => {
+            let (cs, cd) = synth_expr(design, cond, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+            let (ts, td) = synth_expr(design, then_e, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+            let (es, ed) = synth_expr(design, else_e, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+            let w = reddysim.sim.expr_width(design, id)
+            let lvl = (if cd >= td { if cd >= ed { cd } else { ed } } else { if td >= ed { td } else { ed } }) + 1
+            let cid = cells.len()
+            let out_name = "_m$cid"
+            cells.push(SynthCell { id: cid, kind: .Mux, width: w, dst: out_name.clone(), inputs: [cs, ts, es], level: lvl })
+            (out_name, lvl)
+        },
+        .Concat(items) => {
+            let max_d = depth
+            let ins: Vec<str> = []
+            for it in items {
+                let (s, d) = synth_expr(design, it, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+                ins.push(s)
+                if d > max_d { max_d = d }
+            }
+            (dst_hint.clone(), max_d)
+        },
+        .Repeat { elem, .. } => {
+            synth_expr(design, elem, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+        },
+        .FuncCall { args, .. } | .SysCall { args, .. } => {
+            let max_d = depth
+            for a in args {
+                let (_, d) = synth_expr(design, a, dst_hint, depth, mut cells, mut folded, mut inputs_acc)
+                if d > max_d { max_d = d }
+            }
+            (dst_hint.clone(), max_d + 1)
+        },
+        .StringLit(_) => ("0", depth),
+    }
+}
+
+priv fn synth_stmt(
+    design: reddysim.elab.FlatDesign,
+    id: u64,
+    is_seq: bool,
+    is_latch: bool,
+    depth: u64,
+    mut cells: Vec<SynthCell>,
+    mut folded: u64,
+) {
+    match design.stmts[id] {
+        .Empty => {},
+        .Block(items) => {
+            for it in items { synth_stmt(design, it, is_seq, is_latch, depth, mut cells, mut folded) }
+        },
+        .Assign { lhs, rhs, .. } => {
+            let dummy: Vec<str> = []
+            let (src_s, src_d) = synth_expr(design, rhs, lhs.name, depth, mut cells, mut folded, mut dummy)
+            let w: u64 = if design.sig_id(lhs.name) is .Some(sid) { design.signals[sid].width } else { 1 }
+            let kind: CellKind = if is_seq { .Dff } else if is_latch { .Latch } else { .Buf }
+            let cid = cells.len()
+            cells.push(SynthCell { id: cid, kind, width: w, dst: lhs.name.clone(), inputs: [src_s], level: src_d + 1 })
+        },
+        .If { cond, then_s, else_s, has_else, .. } => {
+            let dummy: Vec<str> = []
+            let (cs, cd) = synth_expr(design, cond, "cond", depth, mut cells, mut folded, mut dummy)
+            let cid = cells.len()
+            cells.push(SynthCell { id: cid, kind: .Mux, width: 1, dst: "_if$cid", inputs: [cs], level: cd + 1 })
+            synth_stmt(design, then_s, is_seq, is_latch, cd + 1, mut cells, mut folded)
+            if has_else { synth_stmt(design, else_s, is_seq, is_latch, cd + 1, mut cells, mut folded) }
+        },
+        .Case { expr, arms, .. } => {
+            let dummy: Vec<str> = []
+            let (es, ed) = synth_expr(design, expr, "case", depth, mut cells, mut folded, mut dummy)
+            let cid = cells.len()
+            cells.push(SynthCell { id: cid, kind: .Mux, width: arms.len(), dst: "_case$cid", inputs: [es], level: ed + 1 })
+            for arm in arms {
+                synth_stmt(design, arm.body, is_seq, is_latch, ed + 1, mut cells, mut folded)
+            }
+        },
+        .For { body, .. } | .While { body, .. } | .Repeat { body, .. } => {
+            synth_stmt(design, body, is_seq, is_latch, depth + 1, mut cells, mut folded)
+        },
+        _ => {},
+    }
+}
+
+/// Runs RTL synthesis passes (cell lowering, constant folding, algebraic cleanup, area/timing stats).
+pub fn synthesize(design: reddysim.elab.FlatDesign) -> SynthReport {
+    let cells: Vec<SynthCell> = []
+    let folded: u64 = 0
+
+    // Infer unpacked memory macros
+    let mem_blocks: u64 = 0
+    let mem_bits: u64 = 0
+    for sig in design.signals {
+        if sig.is_array {
+            let depth = if sig.arr_hi >= sig.arr_lo { (sig.arr_hi - sig.arr_lo) + 1 } else { 1 }
+            mem_blocks += 1
+            mem_bits += depth * sig.width
+            let cid = cells.len()
+            cells.push(SynthCell { id: cid, kind: .Mem, width: depth * sig.width, dst: sig.name.clone(), inputs: [], level: 1 })
+        }
+    }
+
+    // Lower continuous assignments
+    for ca in design.assigns {
+        let dummy: Vec<str> = []
+        let (src_s, src_d) = synth_expr(design, ca.rhs, ca.lhs.name, 0, mut cells, mut folded, mut dummy)
+        let w: u64 = if design.sig_id(ca.lhs.name) is .Some(sid) { design.signals[sid].width } else { 1 }
+        let cid = cells.len()
+        cells.push(SynthCell { id: cid, kind: .Buf, width: w, dst: ca.lhs.name.clone(), inputs: [src_s], level: src_d })
+    }
+
+    // Lower combinational always blocks
+    for cb in design.comb_blocks {
+        synth_stmt(design, cb.body, false, false, 0, mut cells, mut folded)
+    }
+    // Lower inferred latches
+    for lb in design.latch_blocks {
+        synth_stmt(design, lb.body, false, true, 0, mut cells, mut folded)
+    }
+    // Lower sequential flip-flops
+    for sb in design.seq_blocks {
+        synth_stmt(design, sb.body, true, false, 0, mut cells, mut folded)
+    }
+
+    // Gather utilization & timing statistics
+    let dff_count: u64 = 0
+    let dff_bits: u64 = 0
+    let latch_count: u64 = 0
+    let mux_count: u64 = 0
+    let arith_count: u64 = 0
+    let logic_count: u64 = 0
+    let total_ge: u64 = 0
+    let max_level: u64 = 0
+
+    for c in cells {
+        total_ge += c.kind.ge_cost(c.width)
+        if c.level > max_level { max_level = c.level }
+        match c.kind {
+            .Dff => { dff_count += 1; dff_bits += c.width },
+            .Latch => { latch_count += 1 },
+            .Mux => { mux_count += 1 },
+            .Add | .Sub | .Mul | .Div | .Mod | .Cmp => { arith_count += 1 },
+            .Not | .And | .Or | .Xor | .Xnor | .Shl | .Shr => { logic_count += 1 },
+            _ => {},
+        }
+    }
+
+    SynthReport {
+        top_name: design.top_name.clone(),
+        total_cells: cells.len(),
+        folded_constants: folded,
+        dff_count,
+        dff_bits,
+        latch_count,
+        mux_count,
+        arith_count,
+        logic_count,
+        mem_blocks,
+        mem_bits,
+        total_ge,
+        logic_depth: max_level,
+        cells,
+    }
+}
+
+pub fn format_report(r: SynthReport) -> str {
+    let out = "=== REDDY SIM RTL Synthesis Report: ${r.top_name} ===\n"
+    out.push("  Total cells:        ${r.total_cells}\n")
+    out.push("  Folded constants:   ${r.folded_constants}\n")
+    out.push("  Flip-Flops (DFF):   ${r.dff_count} (${r.dff_bits} bits)\n")
+    out.push("  Latches:            ${r.latch_count}\n")
+    out.push("  Muxes (MUX):        ${r.mux_count}\n")
+    out.push("  Arithmetic / CMP:   ${r.arith_count}\n")
+    out.push("  Logic / Shift:      ${r.logic_count}\n")
+    out.push("  Memory blocks:      ${r.mem_blocks} (${r.mem_bits} bits)\n")
+    out.push("  Est. area (NAND2):  ${r.total_ge} GE\n")
+    out.push("  Max logic depth:    ${r.logic_depth} level(s)\n")
+    out.push("\n  Cell Netlist Summary:\n")
+    let limit = if r.cells.len() > 24 { 24 } else { r.cells.len() }
+    for i in 0..limit {
+        let c = r.cells[i]
+        out.push("    [${c.id}] ${c.kind.name()} (${c.width}b) -> ${c.dst}  lvl=${c.level}  in=[${std.text.join(c.inputs, ", ")}]\n")
+    }
+    if r.cells.len() > limit {
+        out.push("    ... (${r.cells.len() - limit} more cells)\n")
+    }
+    move out
+}
+
+/// Emits a structural gate/cell-level Verilog netlist comment-annotated with GE & depth.
+pub fn emit_netlist_verilog(design: reddysim.elab.FlatDesign, r: SynthReport) -> str {
+    let out = "// Synthesized structural netlist by REDDY SIM for ${r.top_name}\n"
+    out.push("// Cells: ${r.total_cells} | DFF bits: ${r.dff_bits} | Area: ${r.total_ge} GE | Depth: ${r.logic_depth}\n")
+    out.push("module ${r.top_name}_synth (\n")
+    let ports: Vec<str> = []
+    for s in design.signals {
+        if !(s.dir is .Internal) {
+            let dir_s = match s.dir { .Input => "input wire", .Output => "output wire", _ => "inout wire" }
+            if s.width > 1 {
+                ports.push("    $dir_s [${s.msb}:${s.lsb}] ${s.name}")
+            } else {
+                ports.push("    $dir_s ${s.name}")
+            }
+        }
+    }
+    out.push(std.text.join(ports, ",\n"))
+    out.push("\n);\n")
+    for c in r.cells {
+        out.push("    // cell_${c.id}: ${c.kind.name()} (${c.width}b) dst=${c.dst} lvl=${c.level}\n")
+    }
+    out.push("endmodule\n")
+    move out
+}

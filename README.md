@@ -16,7 +16,7 @@
   - File Explorer sidebar with live search & `ALL` / `RTL` / `VCD` / `STIM` filter pills
   - High-DPI interactive **Waveform Canvas** (wheel zoom at pointer, click-drag pan, click cursor, `Shift+Click` / right-click marker with live **`Δt`**, **`Ctrl+F` signal search/filter** for 440+ signal VCDs, per-signal radix toggle, edge jumping)
   - Integrated **Source Editor** (`Ctrl+S` atomic save, `Save & Wave`) and **Console** output tab
-  - One-click toolbar actions: **▶ Wave**, **⚡ Run TB**, **✓ Lint**, **Info**, **Emit C**, **Emit Blood**
+  - One-click toolbar actions: **▶ Wave**, **⚡ Run TB**, **✓ Lint**, **Synth**, **Verify**, **Info**, **Emit C**, **Emit Blood**
 - **Interactive launcher TUI (`reddysim` / `reddysim tui`)** — browse `.v`, `.sv`, `.vcd`, and `.stim` files, filter by type, run lint/info/sim/codegen with a single key, and jump straight into waveforms.
 - **Built-in Surfer-style waveform viewer (`reddysim wave`)** — zero-dependency terminal viewer using Blood's native `std.sys.Tty`.
   - Connected 1-bit digital traces (`▔`, `▁`, `╱`, `╲`, `┼`, `╳` for `X`/`Z`)
@@ -106,6 +106,12 @@ cd .. && ./reddysim
 # Interactive launcher TUI
 ./reddysim
 
+# Synthesize RTL to cells (GE area, DFF/MUX/MEM counts, logic depth, structural Verilog netlist)
+./reddysim synth examples/sync_fifo.sv --netlist sync_fifo_synth.v
+
+# Verify a waveform (.vcd or live .v sim) against declarative .expect rules
+./reddysim verify-wave examples/fsm_moore1011.v --stim examples/fsm.stim --expect examples/fsm_moore1011.expect
+
 # Run a self-checking IEEE 1800-2023 SystemVerilog testbench
 ./reddysim run examples/sv2023_tb.sv
 
@@ -181,9 +187,10 @@ All 7 previously-deferred subsystems now have real, tested Blood implementations
 - **`dpi.blood`** — IEEE 1800-2023 DPI-C / VPI bridge emitter (`reddysim emit-dpi`) generating `svdpi_reddysim.h` (`s_vpi_vecval` + inline 4-state handle helpers) and `reddysim_dpi_bridge.c` (compiles cleanly under `clang -Wall -Wextra -Werror`).
 - **`sched.blood`** — Verilator `--threads`-style partitioned DAG scheduler (`reddysim info --threads N`) computing BFS wavefront levels, balanced `mtask` partitions, max parallelism, and cross-thread cut edges.
 
-> **Honest scope note:** These modules provide clean, standalone, working cores for each subsystem rather than drop-in parity with commercial simulators (e.g. full Accellera UVM library, industrial SMT constraint solver, dynamic `dlopen` DPI-C runtime invocation inside `sim`, or full multi-threaded worker pool execution).
+- **`synth.blood`** — RTL synthesis engine (`reddysim synth`) lowering expressions, `always_comb`, `always_latch`, `always_ff`, and unpacked arrays into concrete logic cells (`DFF`, `LATCH`, `MUX`, `ADD`/`SUB`/`MUL`/`CMP`, `AND`/`OR`/`XOR`/`NOT`/`SHL`/`SHR`, `MEM`) with constant folding, algebraic simplification, 2-input NAND Gate Equivalent (GE) area estimate, logic depth, and structural Verilog netlist export (`--netlist`).
+- **`tbverify.blood`** — Waveform & testbench verifier (`reddysim verify-wave`) checking any `.vcd` (or live `.v`/`.sv` sim) against declarative `.expect` rules (`at <t> expect`, `always`, `never_xz`, `eventually`, `transitions >= N`, `range ..`), plus automatic stuck-signal and `X`/`Z` hygiene scanning.
 
-## Test Suite
+> **Honest scope note:** These modules provide clean, standalone, working cores for each subsystem rather than drop-in parity with commercial tools (e.g. Yosys/ABC technology mapping to PDK liberty files, full Accellera UVM library, industrial SMT constraint solver, dynamic `dlopen` DPI-C runtime calls inside `sim`, or OS worker-thread execution of `mtask`s).
 
 ---
 

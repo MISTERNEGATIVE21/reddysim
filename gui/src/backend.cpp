@@ -393,6 +393,35 @@ void Backend::runLint() {
     setActiveTab(2);
 }
 
+void Backend::runSynth() {
+    if (m_selectedKind != QLatin1String("rtl"))
+        return;
+    if (m_sourceDirty) saveSource();
+    startProcess(QStringLiteral("Synth (%1)").arg(m_selectedLabel), {QStringLiteral("synth"), m_selectedPath});
+    setActiveTab(2);
+}
+
+void Backend::runVerifyWave() {
+    if (m_selectedPath.isEmpty())
+        return;
+    QFileInfo fi(m_selectedPath);
+    QString expectPath = fi.path() + QLatin1Char('/') + fi.completeBaseName() + QStringLiteral(".expect");
+    if (!QFileInfo::exists(expectPath)) {
+        m_consoleTitle = QStringLiteral("Verify Wave");
+        m_consoleText = QStringLiteral("No matching .expect file found:\n  %1\n\nCreate one with rules like:\n  transitions clk >= 10\n  never_xz det\n  eventually det == 1\n  range state in 0..4\n  at 60 expect det == 1\n").arg(expectPath);
+        emit consoleChanged();
+        m_statusText = QStringLiteral("Missing %1.expect").arg(fi.completeBaseName());
+        emit statusChanged();
+        setActiveTab(2);
+        return;
+    }
+    QStringList args = {QStringLiteral("verify-wave"), m_selectedPath, QStringLiteral("--expect"), expectPath};
+    const QString stim = findMatchingStim(m_selectedPath);
+    if (!stim.isEmpty()) args << QStringLiteral("--stim") << stim;
+    startProcess(QStringLiteral("Verify Wave (%1)").arg(m_selectedLabel), args);
+    setActiveTab(2);
+}
+
 void Backend::runInfo() {
     if (m_selectedKind != QLatin1String("rtl"))
         return;

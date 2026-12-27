@@ -1,0 +1,240 @@
+namespace reddysim.tbverify
+
+@derive(Eq, Show)
+pub struct WaveCheckResult {
+    rule: str,
+    passed: bool,
+    detail: str,
+}
+
+@derive(Eq, Show)
+pub struct WaveVerifyReport {
+    title: str,
+    total: u64,
+    passed: u64,
+    failed: u64,
+    stuck_signals: Vec<str>,
+    xz_signals: Vec<str>,
+    results: Vec<WaveCheckResult>,
+}
+
+priv fn find_signal(wave: reddysim.vcd.WaveData, name: str) -> Option<u64> {
+    for i in 0..wave.signals.len() {
+        if wave.signals[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in line.split(" ") {
+        let t = p.trim()
+        if t != "" { out.push(t.clone()) }
+    }
+    move out
+}
+
+priv fn parse_num(s: str) -> u64 {
+    if s.starts_with("0x") || s.starts_with("0X") {
+        let hex = s[2..s.len()].clone()
+        let v: u64 = 0
+        for i in 0..hex.len() {
+            let b = hex.byte(i)
+            let d: u64 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u64() }
+                else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u64() }
+                else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u64() }
+                else { 0 }
+            v = (v * 16) + d
+        }
+        return v
+    }
+    reddysim.ast.parse_verilog_num(s).value
+}
+
+/// Verifies a VCD waveform against declarative `.expect` rules:
+///   - `at <t> expect <sig> == <val>`
+///   - `always <sig> == <val>` | `always <sig> != <val>`
+///   - `never_xz <sig>`
+///   - `eventually <sig> == <val>`
+///   - `transitions <sig> >= <N>`
+///   - `range <sig> in <lo>..<hi>`
+/// Also computes stuck-signal and X/Z hygiene diagnostics across the whole VCD.
+pub fn verify_waveform(wave: reddysim.vcd.WaveData, spec_text: str) -> WaveVerifyReport {
+    let results: Vec<WaveCheckResult> = []
+    let pass_c: u64 = 0
+    let fail_c: u64 = 0
+
+    // Automatic waveform hygiene scan (stuck signals & X/Z states)
+    let stuck: Vec<str> = []
+    let xz_sigs: Vec<str> = []
+    for sig in wave.signals {
+        if sig.changes.len() <= 1 { stuck.push(sig.name.clone()) }
+        let had_xz = for ch in sig.changes {
+            if ch.val.is_x || ch.val.is_z { break true }
+        } else { false }
+        if had_xz { xz_sigs.push(sig.name.clone()) }
+    }
+
+    for raw in spec_text.lines() {
+        let line = raw.trim()
+        if line == "" || line.starts_with("#") || line.starts_with("//") { continue }
+        let w = split_words(line)
+        if w.len() == 0 { continue }
+        let kw = w[0]
+
+        if kw == "at" && w.len() >= 6 && w[2] == "expect" && w[4] == "==" {
+            let t = parse_num(w[1])
+            let sname = w[3]
+            let expected = parse_num(w[5])
+            if find_signal(wave, sname) is .Some(sid) {
+                match wave.signals[sid].value_at(t) {
+                    .Some(wv) if !wv.is_x && !wv.is_z && wv.val == expected => {
+                        pass_c += 1
+                        results.push(WaveCheckResult { rule: line.clone(), passed: true, detail: "t=$t: $sname == $expected" })
+                    },
+                    .Some(wv) => {
+                        fail_c += 1
+                        results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "t=$t: expected $expected, got ${wv.val}" })
+                    },
+                    .None => {
+                        fail_c += 1
+                        results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "t=$t: no value recorded for $sname" })
+                    },
+                }
+            } else {
+                fail_c += 1
+                results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "signal '$sname' not found in VCD" })
+            }
+        } else if kw == "eventually" && w.len() >= 4 && w[2] == "==" {
+            let sname = w[1]
+            let target = parse_num(w[3])
+            if find_signal(wave, sname) is .Some(sid) {
+                let hit_t: Option<u64> = .None
+                for ch in wave.signals[sid].changes {
+                    if !ch.val.is_x && !ch.val.is_z && ch.val.val == target {
+                        hit_t = .Some(ch.time)
+                        break
+                    }
+                }
+                if hit_t is .Some(t) {
+                    pass_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: true, detail: "reached $target at t=$t" })
+                } else {
+                    fail_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "$sname never reached $target" })
+                }
+            } else {
+                fail_c += 1
+                results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "signal '$sname' not found in VCD" })
+            }
+        } else if kw == "never_xz" && w.len() >= 2 {
+            let sname = w[1]
+            if find_signal(wave, sname) is .Some(sid) {
+                let bad_t: Option<u64> = .None
+                for ch in wave.signals[sid].changes {
+                    if ch.val.is_x || ch.val.is_z { bad_t = .Some(ch.time); break }
+                }
+                if bad_t is .Some(t) {
+                    fail_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "X/Z detected at t=$t" })
+                } else {
+                    pass_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: true, detail: "clean (no X/Z)" })
+                }
+            } else {
+                fail_c += 1
+                results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "signal '$sname' not found in VCD" })
+            }
+        } else if kw == "transitions" && w.len() >= 4 && w[2] == ">=" {
+            let sname = w[1]
+            let min_n = parse_num(w[3])
+            if find_signal(wave, sname) is .Some(sid) {
+                let cnt = wave.signals[sid].changes.len()
+                if cnt >= min_n {
+                    pass_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: true, detail: "$cnt edges >= $min_n" })
+                } else {
+                    fail_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "only $cnt edges (< $min_n)" })
+                }
+            } else {
+                fail_c += 1
+                results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "signal '$sname' not found in VCD" })
+            }
+        } else if kw == "always" && w.len() >= 4 {
+            let sname = w[1]
+            let op = w[2]
+            let val = parse_num(w[3])
+            if find_signal(wave, sname) is .Some(sid) {
+                let fail_t: Option<u64> = .None
+                for ch in wave.signals[sid].changes {
+                    let ok = if op == "==" { !ch.val.is_x && !ch.val.is_z && ch.val.val == val }
+                        else if op == "!=" { ch.val.is_x || ch.val.is_z || ch.val.val != val }
+                        else { false }
+                    if !ok { fail_t = .Some(ch.time); break }
+                }
+                if fail_t is .Some(t) {
+                    fail_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "violated at t=$t" })
+                } else {
+                    pass_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: true, detail: "held across all samples" })
+                }
+            } else {
+                fail_c += 1
+                results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "signal '$sname' not found in VCD" })
+            }
+        } else if kw == "range" && w.len() >= 4 && w[2] == "in" {
+            let sname = w[1]
+            let span = w[3]
+            let dot_pos = span.find("..") catch { NotFound { .. } => { continue } }
+            let lo = parse_num(span[0..dot_pos].clone())
+            let hi = parse_num(span[(dot_pos + 2)..span.len()].clone())
+            if find_signal(wave, sname) is .Some(sid) {
+                let bad_detail = ""
+                let failed = for ch in wave.signals[sid].changes {
+                    if ch.val.is_x || ch.val.is_z || ch.val.val < lo || ch.val.val > hi {
+                        bad_detail = "out of range [$lo..$hi] at t=${ch.time} (got ${ch.val.val})"
+                        break true
+                    }
+                } else { false }
+                if failed {
+                    fail_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: bad_detail })
+                } else {
+                    pass_c += 1
+                    results.push(WaveCheckResult { rule: line.clone(), passed: true, detail: "all samples in [$lo..$hi]" })
+                }
+            } else {
+                fail_c += 1
+                results.push(WaveCheckResult { rule: line.clone(), passed: false, detail: "signal '$sname' not found in VCD" })
+            }
+        }
+    }
+
+    WaveVerifyReport {
+        title: wave.title.clone(),
+        total: pass_c + fail_c,
+        passed: pass_c,
+        failed: fail_c,
+        stuck_signals: stuck,
+        xz_signals: xz_sigs,
+        results,
+    }
+}
+
+pub fn format_verify_report(r: WaveVerifyReport) -> str {
+    let out = "=== REDDY SIM Waveform Verification: ${r.title} ===\n"
+    for res in r.results {
+        let tag = if res.passed { "[PASS]" } else { "[FAIL]" }
+        out.push("  $tag ${res.rule}  (${res.detail})\n")
+    }
+    out.push("\nSummary: ${r.passed}/${r.total} checks passed, ${r.failed} failed\n")
+    if r.stuck_signals.len() > 0 {
+        out.push("Stuck/constant signals (${r.stuck_signals.len()}): ${std.text.join(r.stuck_signals, ", ")}\n")
+    }
+    if r.xz_signals.len() > 0 {
+        out.push("X/Z signals detected (${r.xz_signals.len()}): ${std.text.join(r.xz_signals, ", ")}\n")
+    }
+    move out
+}

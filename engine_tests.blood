@@ -729,3 +729,73 @@ test "multi-threaded partitioned DAG scheduler builds wavefront mtasks" {
     assert sched.max_parallelism >= 4
     assert sched.mtasks.len() >= 4
 }
+
+test "RTL synthesis lowers counter to DFF/ADD/CMP cells and emits Verilog netlist" {
+    let src = """
+    module counter (
+        input wire clk, input wire rst_n, input wire en,
+        output reg [7:0] count, output wire wrap
+    );
+        assign wrap = (count == 8'hFF) & en;
+        always_ff @(posedge clk or negedge rst_n) begin
+            if (!rst_n) count <= 8'd0;
+            else if (en) count <= count + 8'd1;
+        end
+    endmodule
+    """
+    let (ast, pdiags) = reddysim.parser.parse_source(src)
+    let d = reddysim.elab.elaborate(move ast, "", move pdiags)
+    let rep = reddysim.synth.synthesize(d)
+    assert rep.total_cells > 0
+    assert rep.dff_count >= 1
+    assert rep.dff_bits >= 8
+    assert rep.total_ge > 0
+    assert rep.logic_depth >= 1
+    let nl = reddysim.synth.emit_netlist_verilog(d, rep)
+    assert nl.contains("module counter_synth")
+    assert nl.contains("DFF")
+}
+
+test "waveform verifier checks at/eventually/never_xz/transitions/range/always" {
+    let vcd = """
+    $$timescale 1ns $$end
+    $$scope module top $$end
+    $$var wire 1 ! clk $$end
+    $$var wire 1 " det $$end
+    $$var reg 3 # state [2:0] $$end
+    $$upscope $$end
+    $$enddefinitions $$end
+    #0
+    0!
+    0"
+    b000 #
+    #10
+    1!
+    b001 #
+    #20
+    0!
+    1"
+    b100 #
+    #30
+    1!
+    0"
+    b010 #
+    """
+    let w = reddysim.vcd.parse_vcd(vcd, "test.vcd")
+    let good_spec = """
+    transitions clk >= 3
+    never_xz det
+    eventually det == 1
+    range state in 0..4
+    at 20 expect det == 1
+    always state != 7
+    """
+    let r1 = reddysim.tbverify.verify_waveform(w, good_spec)
+    assert r1.total == 6
+    assert r1.passed == 6
+    assert r1.failed == 0
+
+    let bad_spec = "at 20 expect det == 0\nrange state in 0..2\n"
+    let r2 = reddysim.tbverify.verify_waveform(w, bad_spec)
+    assert r2.failed == 2
+}

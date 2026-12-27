@@ -141,6 +141,22 @@ ApplicationWindow {
                 }
 
                 Button {
+                    text: "Synth"
+                    flat: true
+                    enabled: !backend.busy && backend.selectedKind === "rtl"
+                    onClicked: backend.runSynth()
+                    contentItem: Text { text: parent.text; color: "#f9a8d4"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                }
+
+                Button {
+                    text: "Verify"
+                    flat: true
+                    enabled: !backend.busy && (backend.selectedKind === "rtl" || backend.selectedKind === "vcd")
+                    onClicked: backend.runVerifyWave()
+                    contentItem: Text { text: parent.text; color: "#67e8f9"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                }
+
+                Button {
                     text: "Info"
                     flat: true
                     enabled: !backend.busy && backend.selectedKind === "rtl"
